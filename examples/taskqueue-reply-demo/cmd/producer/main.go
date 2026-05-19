@@ -47,7 +47,12 @@ func main() {
 	// ---------------------------------------------------------------
 	// 1. Initialize Broker for sending tasks
 	// ---------------------------------------------------------------
-	broker := asynqbroker.NewBrokerWithConfig(opt, asynqbroker.BrokerConfig{Logger: runtimeLog})
+	defaultMaxRetry := 3
+	broker := asynqbroker.NewBrokerWithConfig(opt, asynqbroker.BrokerConfig{
+		Logger:          runtimeLog,
+		DefaultTimeout:  30 * time.Second,
+		DefaultMaxRetry: &defaultMaxRetry,
+	})
 	defer broker.Close()
 
 	// ---------------------------------------------------------------
@@ -113,7 +118,7 @@ func main() {
 	tasks := []*replydemo.CalcTask{
 		{Operation: "add", Operands: []float64{10, 20}},
 		{Operation: "subtract", Operands: []float64{100, 35}},
-		{Operation: "multiply", Operands: []float64{7, 8}},
+		{Operation: "multiply", Operands: []float64{7, 8}}, // uses per-task timeout override below
 	}
 
 	for _, ct := range tasks {
@@ -129,6 +134,12 @@ func main() {
 			Payload: payload,
 			Queue:   replydemo.CalcRequestQueue,
 			Reply:   &taskqueue.ReplySpec{Queue: replydemo.CalcResponseQueue},
+		}
+		// Demonstrate per-task timeout override for the multiply operation.
+		if ct.Operation == "multiply" {
+			task.Timeout = 10 * time.Second
+			noRetry := 0
+			task.MaxRetry = &noRetry
 		}
 
 		// Register in pending map and increment WaitGroup before Publish

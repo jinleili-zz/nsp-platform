@@ -46,6 +46,8 @@ type Task struct {
     Reply    *ReplySpec
     Priority Priority
     Metadata map[string]string
+    Timeout  time.Duration // Per-task execution timeout; zero means not set
+    MaxRetry *int          // Per-task max retry count; nil means not set
 }
 
 type TaskInfo struct {
@@ -60,6 +62,10 @@ type TaskInfo struct {
 - `Reply` 为 `nil` 表示 fire-and-forget。
 - `Priority` 在当前实现中只是保留字段。
   现在的 asynq 适配并不会自动根据 `Priority` 选队列，业务方应自己决定 `Task.Queue`，消费者再通过 `ConsumerConfig.Queues` 权重体现优先级。
+- `Timeout` 零值表示未设置；正值会在入队时传递 `asynq.Timeout(d)` 限制任务执行时间。
+- `MaxRetry` 为 `nil` 表示未设置；非 `nil` 时传递 `asynq.MaxRetry(*n)`，可显式设为 `ptr(0)` 表示不重试。负值会被钳制为 0。
+- `BrokerConfig.DefaultTimeout` 和 `BrokerConfig.DefaultMaxRetry` 可设置 Broker 实例级别的默认值。
+- 优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次重试 / 30min 超时）`
 
 ## 接口
 
@@ -124,6 +130,7 @@ package main
 import (
     "context"
     "encoding/json"
+    "time"
 
     "github.com/hibiken/asynq"
 
@@ -132,7 +139,11 @@ import (
 )
 
 func main() {
-    broker := asynqbroker.NewBroker(asynq.RedisClientOpt{Addr: "127.0.0.1:6379"})
+    defaultMaxRetry := 3
+    broker := asynqbroker.NewBrokerWithConfig(asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}, asynqbroker.BrokerConfig{
+        DefaultTimeout:  30 * time.Second,
+        DefaultMaxRetry: &defaultMaxRetry,
+    })
     defer broker.Close()
 
     body, _ := json.Marshal(map[string]any{
@@ -140,6 +151,7 @@ func main() {
         "user_id":  "U-001",
     })
 
+    // Uses broker defaults: 30s timeout, 3 retries
     _, _ = broker.Publish(context.Background(), &taskqueue.Task{
         Type:    "order:create",
         Payload: body,
@@ -148,6 +160,16 @@ func main() {
         Metadata: map[string]string{
             "tenant": "acme",
         },
+    })
+
+    // Per-task override: 5s timeout, no retry
+    noRetry := 0
+    _, _ = broker.Publish(context.Background(), &taskqueue.Task{
+        Type:     "order:notify",
+        Payload:  body,
+        Queue:    "orders:high",
+        Timeout:  5 * time.Second,
+        MaxRetry: &noRetry,
     })
 }
 ```

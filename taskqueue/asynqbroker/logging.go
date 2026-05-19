@@ -2,6 +2,7 @@ package asynqbroker
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/jinleili-zz/nsp-platform/logger"
@@ -13,7 +14,9 @@ const (
 )
 
 type BrokerConfig struct {
-	Logger logger.Logger
+	Logger          logger.Logger
+	DefaultTimeout  time.Duration // Broker-wide default task timeout; zero means not set
+	DefaultMaxRetry *int          // Broker-wide default max retry; nil means not set
 }
 
 type InspectorConfig struct {

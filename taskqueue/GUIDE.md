@@ -29,6 +29,8 @@ type Task struct {
     Reply    *ReplySpec
     Priority Priority
     Metadata map[string]string
+    Timeout  time.Duration
+    MaxRetry *int
 }
 ```
 
@@ -38,14 +40,19 @@ type Task struct {
 - `Queue` 由业务自己决定
 - `Reply` 为 `nil` 时表示 producer 不指定回复队列，由 consumer 按业务约定自行选择回复队列
 - `Priority` 是保留字段，不会自动映射成队列
+- `Timeout` 零值表示未设置，正值限制任务执行时间
+- `MaxRetry` 为 `nil` 表示未设置，`ptr(0)` 表示不重试，负值会被钳制为 0
 
 ## 发布任务
 
 ```go
 runtimeLog := logger.Platform().With("module", "mail-worker")
 
+defaultMaxRetry := 3
 broker := asynqbroker.NewBrokerWithConfig(asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}, asynqbroker.BrokerConfig{
-    Logger: runtimeLog,
+    Logger:          runtimeLog,
+    DefaultTimeout:  30 * time.Second,
+    DefaultMaxRetry: &defaultMaxRetry,
 })
 defer broker.Close()
 
@@ -54,6 +61,7 @@ body, _ := json.Marshal(map[string]any{
     "title": "welcome",
 })
 
+// Uses broker defaults (30s timeout, 3 retries)
 info, err := broker.Publish(ctx, &taskqueue.Task{
     Type:    "email:send",
     Payload: body,
@@ -62,6 +70,16 @@ info, err := broker.Publish(ctx, &taskqueue.Task{
     Metadata: map[string]string{
         "tenant": "acme",
     },
+})
+
+// Per-task override: short timeout, no retry
+noRetry := 0
+_, _ = broker.Publish(ctx, &taskqueue.Task{
+    Type:     "email:verify",
+    Payload:  body,
+    Queue:    "mail:high",
+    Timeout:  5 * time.Second,
+    MaxRetry: &noRetry,
 })
 ```
 
@@ -95,6 +113,20 @@ consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) er
 如果不显式提供 `RuntimeLogger` / `BrokerConfig.Logger` / `InspectorConfig.Logger`，`asynqbroker` 默认使用仓库 `logger.Platform()` 记录运行时日志；如果 `ConsumerConfig.Logger` 为空，asynq 框架日志也会默认桥接到仓库 `logger`。
 
 `ConsumerConfig.TaskCheckInterval` 用于控制所有队列都空闲时，consumer 轮询新任务的间隔。`0` 或负值不会显式传给 asynq，保持其内部默认值 `1s`；正值会被限制在 `[200ms, 2s]` 范围内，越界时会自动钳制并通过运行时日志输出 warn。
+
+## Timeout 与 MaxRetry
+
+`BrokerConfig` 支持设置 Broker 实例级别的默认超时和重试次数：
+
+- `DefaultTimeout`：Broker 级默认超时，零值表示不设置
+- `DefaultMaxRetry`：Broker 级默认重试次数，`nil` 表示不设置
+
+`Task` 上可以 per-task 覆盖：
+
+- `Task.Timeout`：正值覆盖 Broker 默认
+- `Task.MaxRetry`：非 `nil` 覆盖 Broker 默认
+
+优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次 / 30min）`
 
 ## Reply 约定
 
