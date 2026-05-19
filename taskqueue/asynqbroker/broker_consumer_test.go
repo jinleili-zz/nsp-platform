@@ -405,3 +405,291 @@ func assertConsumerStartsAndStops(t *testing.T, consumer *Consumer, opt asynq.Re
 		t.Fatal("timed out waiting for consumer shutdown")
 	}
 }
+
+func intPtr(n int) *int { return &n }
+
+func TestResolveTimeout(t *testing.T) {
+	tests := []struct {
+		name          string
+		taskTimeout   time.Duration
+		brokerDefault time.Duration
+		want          time.Duration
+	}{
+		{
+			name:          "task timeout wins over broker default",
+			taskTimeout:   10 * time.Second,
+			brokerDefault: 30 * time.Second,
+			want:          10 * time.Second,
+		},
+		{
+			name:          "broker default used when task is zero",
+			taskTimeout:   0,
+			brokerDefault: 30 * time.Second,
+			want:          30 * time.Second,
+		},
+		{
+			name:          "neither set returns zero",
+			taskTimeout:   0,
+			brokerDefault: 0,
+			want:          0,
+		},
+		{
+			name:          "task timeout used when broker default is zero",
+			taskTimeout:   15 * time.Second,
+			brokerDefault: 0,
+			want:          15 * time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveTimeout(tc.taskTimeout, tc.brokerDefault)
+			if got != tc.want {
+				t.Fatalf("resolveTimeout(%v, %v) = %v, want %v", tc.taskTimeout, tc.brokerDefault, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveMaxRetry(t *testing.T) {
+	tests := []struct {
+		name          string
+		taskMaxRetry  *int
+		brokerDefault *int
+		want          *int
+	}{
+		{
+			name:          "task max retry wins over broker default",
+			taskMaxRetry:  intPtr(3),
+			brokerDefault: intPtr(10),
+			want:          intPtr(3),
+		},
+		{
+			name:          "broker default used when task is nil",
+			taskMaxRetry:  nil,
+			brokerDefault: intPtr(5),
+			want:          intPtr(5),
+		},
+		{
+			name:          "neither set returns nil",
+			taskMaxRetry:  nil,
+			brokerDefault: nil,
+			want:          nil,
+		},
+		{
+			name:          "task zero means no retry",
+			taskMaxRetry:  intPtr(0),
+			brokerDefault: intPtr(10),
+			want:          intPtr(0),
+		},
+		{
+			name:          "task set when broker default is nil",
+			taskMaxRetry:  intPtr(7),
+			brokerDefault: nil,
+			want:          intPtr(7),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveMaxRetry(tc.taskMaxRetry, tc.brokerDefault)
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("resolveMaxRetry() = %v, want nil", *got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("resolveMaxRetry() = nil, want %v", *tc.want)
+			}
+			if *got != *tc.want {
+				t.Fatalf("resolveMaxRetry() = %v, want %v", *got, *tc.want)
+			}
+		})
+	}
+}
+
+func TestBrokerPublishWithTimeoutAndMaxRetry(t *testing.T) {
+	tests := []struct {
+		name         string
+		brokerCfg    BrokerConfig
+		task         *taskqueue.Task
+		wantMaxRetry int
+	}{
+		{
+			name:      "task explicit max retry",
+			brokerCfg: BrokerConfig{},
+			task: &taskqueue.Task{
+				Type:     "test_task",
+				Payload:  []byte(`{}`),
+				Queue:    "test-q",
+				MaxRetry: intPtr(3),
+			},
+			wantMaxRetry: 3,
+		},
+		{
+			name:      "task max retry zero means no retry",
+			brokerCfg: BrokerConfig{},
+			task: &taskqueue.Task{
+				Type:     "test_task",
+				Payload:  []byte(`{}`),
+				Queue:    "test-q",
+				MaxRetry: intPtr(0),
+			},
+			wantMaxRetry: 0,
+		},
+		{
+			name:      "negative max retry clamped to zero",
+			brokerCfg: BrokerConfig{},
+			task: &taskqueue.Task{
+				Type:     "test_task",
+				Payload:  []byte(`{}`),
+				Queue:    "test-q",
+				MaxRetry: intPtr(-1),
+			},
+			wantMaxRetry: 0,
+		},
+		{
+			name: "broker default max retry when task is nil",
+			brokerCfg: BrokerConfig{
+				DefaultMaxRetry: intPtr(5),
+			},
+			task: &taskqueue.Task{
+				Type:    "test_task",
+				Payload: []byte(`{}`),
+				Queue:   "test-q",
+			},
+			wantMaxRetry: 5,
+		},
+		{
+			name: "task max retry overrides broker default",
+			brokerCfg: BrokerConfig{
+				DefaultMaxRetry: intPtr(10),
+			},
+			task: &taskqueue.Task{
+				Type:     "test_task",
+				Payload:  []byte(`{}`),
+				Queue:    "test-q",
+				MaxRetry: intPtr(2),
+			},
+			wantMaxRetry: 2,
+		},
+		{
+			name:      "neither set uses asynq default 25",
+			brokerCfg: BrokerConfig{},
+			task: &taskqueue.Task{
+				Type:    "test_task",
+				Payload: []byte(`{}`),
+				Queue:   "test-q",
+			},
+			wantMaxRetry: 25,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, opt := newMiniredis(t)
+			broker := NewBrokerWithConfig(opt, tc.brokerCfg)
+			t.Cleanup(func() { _ = broker.Close() })
+
+			inspector := newInspectorForTest(t, opt)
+
+			info, err := broker.Publish(context.Background(), tc.task)
+			if err != nil {
+				t.Fatalf("Publish() error = %v", err)
+			}
+
+			detail := waitForTaskState(t, inspector, "test-q", info.BrokerTaskID, taskqueue.TaskStatePending)
+			if detail.MaxRetry != tc.wantMaxRetry {
+				t.Fatalf("task MaxRetry = %d, want %d", detail.MaxRetry, tc.wantMaxRetry)
+			}
+		})
+	}
+}
+
+func TestBrokerPublishWithTimeout(t *testing.T) {
+	tests := []struct {
+		name        string
+		brokerCfg   BrokerConfig
+		task        *taskqueue.Task
+		wantTimeout time.Duration
+	}{
+		{
+			name:      "task explicit timeout",
+			brokerCfg: BrokerConfig{},
+			task: &taskqueue.Task{
+				Type:    "test_task",
+				Payload: []byte(`{}`),
+				Queue:   "timeout-q",
+				Timeout: 10 * time.Second,
+			},
+			wantTimeout: 10 * time.Second,
+		},
+		{
+			name: "broker default timeout",
+			brokerCfg: BrokerConfig{
+				DefaultTimeout: 30 * time.Second,
+			},
+			task: &taskqueue.Task{
+				Type:    "test_task",
+				Payload: []byte(`{}`),
+				Queue:   "timeout-q",
+			},
+			wantTimeout: 30 * time.Second,
+		},
+		{
+			name: "task timeout overrides broker default",
+			brokerCfg: BrokerConfig{
+				DefaultTimeout: 60 * time.Second,
+			},
+			task: &taskqueue.Task{
+				Type:    "test_task",
+				Payload: []byte(`{}`),
+				Queue:   "timeout-q",
+				Timeout: 5 * time.Second,
+			},
+			wantTimeout: 5 * time.Second,
+		},
+		{
+			name:      "neither set uses asynq default 30min",
+			brokerCfg: BrokerConfig{},
+			task: &taskqueue.Task{
+				Type:    "test_task",
+				Payload: []byte(`{}`),
+				Queue:   "timeout-q",
+			},
+			wantTimeout: 30 * time.Minute,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, opt := newMiniredis(t)
+			broker := NewBrokerWithConfig(opt, tc.brokerCfg)
+			t.Cleanup(func() { _ = broker.Close() })
+
+			info, err := broker.Publish(context.Background(), tc.task)
+			if err != nil {
+				t.Fatalf("Publish() error = %v", err)
+			}
+
+			// Use raw asynq.Inspector to verify the actual Timeout stored in Redis.
+			rawInspector := asynq.NewInspector(opt)
+			t.Cleanup(func() { _ = rawInspector.Close() })
+
+			var taskInfo *asynq.TaskInfo
+			waitFor(t, "raw task info", func() (bool, error) {
+				ti, err := rawInspector.GetTaskInfo("timeout-q", info.BrokerTaskID)
+				if err != nil {
+					return false, nil
+				}
+				taskInfo = ti
+				return true, nil
+			})
+
+			if taskInfo.Timeout != tc.wantTimeout {
+				t.Fatalf("task Timeout = %v, want %v", taskInfo.Timeout, tc.wantTimeout)
+			}
+		})
+	}
+}

@@ -302,6 +302,13 @@ examples/
 - `asynqbroker.ConsumerConfig` 当前包含 `Concurrency`、`Queues`、`StrictPriority`、`TaskCheckInterval`、`Logger`、`RuntimeLogger`
 - `TaskCheckInterval` 零值和负值都会保持 asynq 内部默认 `1 * time.Second`
 - 正值会被限制在 `[200ms, 2s]` 范围内；越界时使用 clamp 后的值，并通过运行时日志输出 warn
+- `taskqueue.Task` 当前包含 `Timeout time.Duration` 和 `MaxRetry *int` 字段，用于在 Publish 时指定任务级别的超时时间和最大重试次数
+- `Timeout` 零值表示"未设置"，不传 `asynq.Timeout()` option
+- `MaxRetry` 为 `nil` 表示"未设置"，`*int` 指针允许区分"未设置"与"显式设为 0（不重试）"
+- 负数 `MaxRetry` 会被钳制为 0
+- `asynqbroker.BrokerConfig` 当前包含 `Logger`、`DefaultTimeout time.Duration`、`DefaultMaxRetry *int`
+- `DefaultTimeout` 和 `DefaultMaxRetry` 作为 Broker 实例级别的默认值
+- Publish 时优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次 / 30min）`
 
 ## 示例与中间件顺序
 

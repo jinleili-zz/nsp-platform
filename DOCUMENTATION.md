@@ -1011,6 +1011,8 @@ type Task struct {
     Reply    *ReplySpec
     Priority Priority
     Metadata map[string]string
+    Timeout  time.Duration // Per-task execution timeout; zero means not set
+    MaxRetry *int          // Per-task max retry count; nil means not set
 }
 ```
 
@@ -1020,6 +1022,10 @@ type Task struct {
 - `Queue` 由业务方显式指定
 - `Reply` 为 `nil` 时表示不要求 worker 回复
 - `Priority` 在当前实现中是保留字段，不会自动映射成队列名
+- `Timeout` 零值表示未设置；正值在入队时传递 `asynq.Timeout(d)` 限制任务执行时间
+- `MaxRetry` 为 `nil` 表示未设置；非 `nil` 时传递 `asynq.MaxRetry(*n)`，可显式设为 0 表示不重试
+- `BrokerConfig.DefaultTimeout` / `DefaultMaxRetry` 可设置 Broker 实例级别默认值
+- 优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次 / 30min）`
 
 ### API 列表
 
