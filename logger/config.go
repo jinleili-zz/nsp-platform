@@ -191,6 +191,33 @@ func DefaultConfig(serviceName string) *Config {
 	}
 }
 
+// Mode represents a coarse-grained deployment mode for log configuration.
+// Valid values: "dev", "prod" (any other value falls back to "dev").
+type Mode string
+
+const (
+	// ModeDev selects DevelopmentConfig: console format, debug level, no sampling.
+	ModeDev Mode = "dev"
+	// ModeProd selects DefaultConfig: JSON format, info level, sampling enabled.
+	ModeProd Mode = "prod"
+)
+
+// ResolveConfig picks a preset Config based on mode.
+//
+// - "prod" / "production" -> DefaultConfig (JSON, info, sampling, rotation)
+// - any other value       -> DevelopmentConfig (console, debug, no sampling)
+//
+// This is the recommended entry point when the deployment environment is
+// selected via a single environment variable (e.g. LOG_MODE).
+func ResolveConfig(serviceName string, mode string) *Config {
+	switch Mode(mode) {
+	case ModeProd, "production":
+		return DefaultConfig(serviceName)
+	default:
+		return DevelopmentConfig(serviceName)
+	}
+}
+
 // DevelopmentConfig returns a development-friendly configuration.
 // This configuration is optimized for local development:
 // - Console format for human readability
