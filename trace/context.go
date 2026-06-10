@@ -12,7 +12,7 @@ type traceContextKey struct{}
 
 // TraceContext 链路追踪上下文，包含完整的追踪信息
 type TraceContext struct {
-	// TraceID 全链路唯一标识（32位hex字符串，16字节随机数）
+	// TraceID 全链路唯一标识（16或32位hex字符串，兼容上游64bit和128bit格式）
 	TraceID string
 
 	// SpanId 当前服务本次处理的标识（16位hex字符串，8字节随机数）

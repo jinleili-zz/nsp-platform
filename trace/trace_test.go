@@ -943,3 +943,278 @@ func TestTraceFromMetadata_DefaultSampled(t *testing.T) {
 		t.Error("Sampled should default to true when missing")
 	}
 }
+
+// --- 16 位 TraceID 支持的测试 ---
+
+// TestIsValidTraceID 测试 isValidTraceID 函数
+func TestIsValidTraceID(t *testing.T) {
+	// 16 位有效 hex
+	if !isValidTraceID("4bf92f3577b34da6") {
+		t.Error("16-char hex should be valid TraceID")
+	}
+
+	// 32 位有效 hex
+	if !isValidTraceID("4bf92f3577b34da6a3ce929d0e0e4736") {
+		t.Error("32-char hex should be valid TraceID")
+	}
+
+	// 无效长度：15 位
+	if isValidTraceID("4bf92f3577b34da") {
+		t.Error("15-char should not be valid TraceID")
+	}
+
+	// 无效长度：31 位
+	if isValidTraceID("4bf92f3577b34da6a3ce929d0e0e473") {
+		t.Error("31-char should not be valid TraceID")
+	}
+
+	// 无效长度：8 位
+	if isValidTraceID("4bf92f35") {
+		t.Error("8-char should not be valid TraceID")
+	}
+
+	// 空 string
+	if isValidTraceID("") {
+		t.Error("empty string should not be valid TraceID")
+	}
+
+	// 16 位但非 hex
+	if isValidTraceID("4bf92f3577b34da!") {
+		t.Error("16-char non-hex should not be valid TraceID")
+	}
+
+	// 32 位但非 hex
+	if isValidTraceID("4bf92f3577b34da6a3ce929d0e0e473!") {
+		t.Error("32-char non-hex should not be valid TraceID")
+	}
+}
+
+// TestExtractWith16CharTraceID 测试 16 位 X-B3-TraceId 的提取
+func TestExtractWith16CharTraceID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set(HeaderTraceID, "4bf92f3577b34da6")
+
+	tc := Extract(req, "test-instance")
+
+	// 应继承 16 位 TraceID
+	if tc.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("TraceID should be inherited as 16-char, got %s", tc.TraceID)
+	}
+
+	// ParentSpanId 应为空（无上游 SpanId）
+	if tc.ParentSpanId != "" {
+		t.Errorf("ParentSpanId should be empty, got %s", tc.ParentSpanId)
+	}
+
+	// SpanId 应新生成（仍然是 16 位）
+	if len(tc.SpanId) != 16 {
+		t.Errorf("SpanId should be 16 characters, got %d", len(tc.SpanId))
+	}
+}
+
+// TestExtractWith16CharRequestID 测试 16 位 X-Request-Id 的提取
+func TestExtractWith16CharRequestID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set(HeaderRequestID, "4bf92f3577b34da6")
+
+	tc := Extract(req, "test-instance")
+
+	// TraceID 应等于 16 位 X-Request-Id
+	if tc.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("TraceID should be 16-char X-Request-Id value, got %s", tc.TraceID)
+	}
+}
+
+// TestExtractWith16CharTraceIDAndSpanID 测试 16 位 TraceID + SpanId 的完整提取
+func TestExtractWith16CharTraceIDAndSpanID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set(HeaderTraceID, "4bf92f3577b34da6")
+	req.Header.Set(HeaderSpanId, "00f067aa0ba902b7")
+
+	tc := Extract(req, "test-instance")
+
+	// 应继承 16 位 TraceID
+	if tc.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("TraceID should be 16-char, got %s", tc.TraceID)
+	}
+
+	// ParentSpanId 应等于上游的 SpanId
+	if tc.ParentSpanId != "00f067aa0ba902b7" {
+		t.Errorf("ParentSpanId should be '00f067aa0ba902b7', got %s", tc.ParentSpanId)
+	}
+
+	// SpanId 应新生成
+	if tc.SpanId == "" {
+		t.Error("SpanId should be generated")
+	}
+}
+
+// TestFullPropagationChain_16CharTraceID 测试 16 位 TraceID 完整透传链路
+func TestFullPropagationChain_16CharTraceID(t *testing.T) {
+	// 模拟上游传入 16 位 TraceID
+	upstreamReq := httptest.NewRequest(http.MethodGet, "/upstream", nil)
+	upstreamReq.Header.Set(HeaderTraceID, "4bf92f3577b34da6")
+	upstreamReq.Header.Set(HeaderSpanId, "a1b2c3d4e5f6a7b8")
+
+	upstreamTC := Extract(upstreamReq, "upstream-pod")
+
+	// 应继承 16 位 TraceID
+	if upstreamTC.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("TraceID should be '4bf92f3577b34da6', got %s", upstreamTC.TraceID)
+	}
+
+	// 模拟 upstream 调用下游
+	downstreamReq := httptest.NewRequest(http.MethodGet, "/downstream", nil)
+	Inject(downstreamReq, upstreamTC)
+
+	// 模拟下游服务接收请求
+	downstreamTC := Extract(downstreamReq, "downstream-pod")
+
+	// 下游应继承 16 位 TraceID
+	if downstreamTC.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("TraceID should be preserved as 16-char '4bf92f3577b34da6', got %s", downstreamTC.TraceID)
+	}
+
+	// 下游 ParentSpanId 应等于 upstream 的 SpanId
+	if downstreamTC.ParentSpanId != upstreamTC.SpanId {
+		t.Errorf("ParentSpanId should be upstream SpanId, got %s, want %s", downstreamTC.ParentSpanId, upstreamTC.SpanId)
+	}
+
+	// TraceID 在整条链路中保持一致
+	if upstreamTC.TraceID != downstreamTC.TraceID {
+		t.Error("TraceID should be same across all hops")
+	}
+
+	t.Logf("16-char chain:\n  upstream:   TraceID=%s, SpanId=%s\n  downstream: TraceID=%s, SpanId=%s, ParentSpanId=%s",
+		upstreamTC.TraceID, upstreamTC.SpanId,
+		downstreamTC.TraceID, downstreamTC.SpanId, downstreamTC.ParentSpanId)
+}
+
+// TestTraceFromMetadata_16CharTraceID 测试从 metadata 恢复 16 位 TraceID
+func TestTraceFromMetadata_16CharTraceID(t *testing.T) {
+	m := map[string]string{
+		"trace_id": "4bf92f3577b34da6",
+		"span_id":  "00f067aa0ba902b7",
+		"sampled":  "1",
+	}
+	tc := TraceFromMetadata(m, "test-instance")
+	if tc == nil {
+		t.Fatal("Expected non-nil TraceContext for 16-char trace_id")
+	}
+	if tc.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("TraceID should be '4bf92f3577b34da6', got %s", tc.TraceID)
+	}
+	if tc.ParentSpanId != "00f067aa0ba902b7" {
+		t.Errorf("ParentSpanId mismatch")
+	}
+	if !tc.Sampled {
+		t.Error("Sampled should be true")
+	}
+	if tc.SpanId == "" {
+		t.Error("SpanId should be generated")
+	}
+}
+
+// TestTraceFromMetadata_Invalid16PlusCharTraceID 测试 17 位 trace_id 被拒绝
+func TestTraceFromMetadata_Invalid16PlusCharTraceID(t *testing.T) {
+	m := map[string]string{
+		"trace_id": "4bf92f3577b34da61", // 17 位 hex
+	}
+	tc := TraceFromMetadata(m, "test-instance")
+	if tc != nil {
+		t.Errorf("17-char trace_id should be rejected, got %v", tc)
+	}
+}
+
+// TestGinMiddlewareIntegration_16CharTraceID 测试 Gin 中间件处理 16 位 TraceID
+func TestGinMiddlewareIntegration_16CharTraceID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var handlerTC *TraceContext
+
+	r := gin.New()
+	r.Use(TraceMiddleware("test-instance"))
+	r.GET("/test", func(c *gin.Context) {
+		tc, _ := TraceFromGin(c)
+		handlerTC = tc
+		c.String(http.StatusOK, "ok")
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set(HeaderTraceID, "4bf92f3577b34da6")
+	req.Header.Set(HeaderSpanId, "00f067aa0ba902b7")
+
+	recorder := httptest.NewRecorder()
+	r.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusOK {
+		t.Errorf("Expected status 200, got %d", recorder.Code)
+	}
+
+	// 响应头应保留 16 位 TraceID
+	if recorder.Header().Get(HeaderTraceID) != "4bf92f3577b34da6" {
+		t.Errorf("Response X-B3-TraceId should be '4bf92f3577b34da6', got %s", recorder.Header().Get(HeaderTraceID))
+	}
+	if recorder.Header().Get(HeaderRequestID) != "4bf92f3577b34da6" {
+		t.Errorf("Response X-Request-Id should be '4bf92f3577b34da6', got %s", recorder.Header().Get(HeaderRequestID))
+	}
+
+	// Handler 内应继承 16 位 TraceID
+	if handlerTC == nil {
+		t.Fatal("Handler should have TraceContext")
+	}
+	if handlerTC.TraceID != "4bf92f3577b34da6" {
+		t.Errorf("Handler TraceID should be '4bf92f3577b34da6', got %s", handlerTC.TraceID)
+	}
+	if handlerTC.ParentSpanId != "00f067aa0ba902b7" {
+		t.Error("ParentSpanId should be the incoming X-B3-SpanId")
+	}
+}
+
+// TestTracedClientDo_16CharTraceID 测试 TracedClient 透传 16 位 TraceID
+func TestTracedClientDo_16CharTraceID(t *testing.T) {
+	var receivedHeaders http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := NewTracedClient(nil)
+	tc := &TraceContext{
+		TraceID: "4bf92f3577b34da6",
+		SpanId:  "00f067aa0ba902b7",
+		Sampled: true,
+	}
+	ctx := ContextWithTrace(context.Background(), tc)
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// 下游应收到的 16 位 TraceID
+	if receivedHeaders.Get(HeaderTraceID) != "4bf92f3577b34da6" {
+		t.Errorf("X-B3-TraceId should be '4bf92f3577b34da6', got %s", receivedHeaders.Get(HeaderTraceID))
+	}
+}
+
+// TestInjectResponseHeaders_16CharTraceID 测试响应头写入 16 位 TraceID
+func TestInjectResponseHeaders_16CharTraceID(t *testing.T) {
+	tc := &TraceContext{
+		TraceID: "4bf92f3577b34da6",
+		SpanId:  "00f067aa0ba902b7",
+	}
+
+	recorder := httptest.NewRecorder()
+	InjectResponse(recorder, tc)
+
+	if recorder.Header().Get(HeaderTraceID) != "4bf92f3577b34da6" {
+		t.Errorf("X-B3-TraceId should be '4bf92f3577b34da6', got %s", recorder.Header().Get(HeaderTraceID))
+	}
+	if recorder.Header().Get(HeaderRequestID) != "4bf92f3577b34da6" {
+		t.Errorf("X-Request-Id should be '4bf92f3577b34da6', got %s", recorder.Header().Get(HeaderRequestID))
+	}
+}

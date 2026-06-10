@@ -412,7 +412,7 @@ Line 6: hex(SHA256(body))
 #### TraceContext - 追踪上下文
 ```go
 type TraceContext struct {
-    TraceID      string  // 全链路唯一标识 (32位hex)
+    TraceID      string  // 全链路唯一标识 (16或32位hex)
     SpanId       string  // 当前服务处理标识 (16位hex)
     ParentSpanId string  // 上游 SpanId
     InstanceId   string  // 实例标识 (k8s Pod 名称)
@@ -436,7 +436,7 @@ type TraceContext struct {
 
 | 函数 | 说明 |
 |-----|------|
-| `NewTraceID() string` | 生成 32 位 TraceID |
+| `NewTraceID() string` | 生成 32 位 TraceID（接受 16 或 32 位入站 ID） |
 | `NewSpanId() string` | 生成 16 位 SpanId |
 | `GetInstanceId() string` | 获取实例标识 |
 

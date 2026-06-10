@@ -81,9 +81,9 @@ nsp-common/
 
 ### TraceID
 - 标识一次完整的请求链路，全程唯一不变
-- 格式：16 字节随机数，hex 编码为 32 位字符串
+- 格式：8 或 16 字节随机数，hex 编码为 16 或 32 位字符串
 - 示例：4bf92f3577b34da6a3ce929d0e0e4736
-- 与 B3 标准格式一致（128bit）
+- 与 B3 标准格式一致（兼容 64bit 和 128bit）
 
 ### SpanId
 - 标识当前服务对本次请求的一次处理，每个服务独立生成，不复用上游的值
@@ -150,7 +150,7 @@ func (tc *TraceContext) LogFields() map[string]string
 
 使用 crypto/rand 实现，保证随机性：
 
-// NewTraceID 生成 32 位 hex 字符串的 TraceID（16字节随机数）
+// NewTraceID 生成 32 位 hex 字符串的 TraceID（16字节随机数，接受 16 或 32 位入站 ID）
 func NewTraceID() string
 
 // NewSpanId 生成 16 位 hex 字符串的 SpanId（8字节随机数）
