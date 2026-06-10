@@ -18,7 +18,7 @@ Trace 模块解决以下问题：
 
 | 概念 | 格式 | 说明 |
 |------|------|------|
-| `TraceID` | 32 位 hex（16 字节） | 全链路唯一标识，一次请求从入口到结束保持不变 |
+| `TraceID` | 16 或 32 位 hex（8 或 16 字节） | 全链路唯一标识，一次请求从入口到结束保持不变 |
 | `SpanID` | 16 位 hex（8 字节） | 每个服务独立生成，标识当前服务的一次处理 |
 | `ParentSpanID` | 16 位 hex | 上游服务的 SpanID，用于构建调用树（root span 时为空） |
 | `InstanceID` | 字符串 | 当前服务实例标识，通常为 K8s Pod 名称 |
@@ -44,7 +44,7 @@ func TraceFromContext(ctx context.Context) (*TraceContext, bool)
 func MustTraceFromContext(ctx context.Context) *TraceContext  // 不存在返回空结构体
 
 // ID 生成
-func NewTraceID() string      // 生成 32 位 hex TraceID
+func NewTraceID() string      // 生成 32 位 hex TraceID（接受 16 或 32 位入站 ID）
 func NewSpanId() string       // 生成 16 位 hex SpanID
 func GetInstanceId() string   // 获取实例 ID（HOSTNAME 环境变量）
 
@@ -67,7 +67,7 @@ func NewTracedClient(inner *http.Client) *TracedClient
 
 | Header | 方向 | 说明 |
 |--------|------|------|
-| `X-B3-TraceId` | 入站/出站 | TraceID（32 位 hex） |
+| `X-B3-TraceId` | 入站/出站 | TraceID（16 或 32 位 hex） |
 | `X-B3-SpanId` | 入站/出站 | 发送方的 SpanID（接收方存为 ParentSpanID） |
 | `X-B3-Sampled` | 入站/出站 | 采样标志（"1" 或 "0"） |
 | `X-Request-Id` | 入站/响应 | 兼容网关，等于 TraceID |
@@ -266,7 +266,7 @@ router.Use(trace.TraceMiddleware(instanceID))
 ### TraceID 格式校验
 
 Extract 会校验 TraceID 和 SpanID 的格式（必须是有效 hex 字符串）：
-- TraceID：32 位 hex
+- TraceID：16 或 32 位 hex
 - SpanID：16 位 hex
 
 格式不符时会生成新 ID，保证格式一致性。

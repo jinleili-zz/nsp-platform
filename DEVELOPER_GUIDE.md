@@ -866,7 +866,7 @@ Trace 模块为 NSP 平台提供**分布式链路追踪**能力，遵循 [B3 规
 // import "github.com/jinleili-zz/nsp-platform/trace"
 
 type TraceContext struct {
-    TraceID      string // 全链路唯一 ID，32位 hex（128bit）
+    TraceID      string // 全链路唯一 ID，16或32位 hex（64/128bit）
     SpanId       string // 本服务本次处理的 ID，16位 hex（64bit）
     ParentSpanId string // 上游服务的 SpanId，root span 时为空
     InstanceId   string // 服务实例标识（来自 HOSTNAME 环境变量）
@@ -892,7 +892,7 @@ trace.InjectResponse(w http.ResponseWriter, tc *TraceContext)
 
 // ID 生成
 instanceId := trace.GetInstanceId() // 读取 HOSTNAME 或 os.Hostname()
-traceID    := trace.NewTraceID()    // 32位 hex
+traceID    := trace.NewTraceID()    // 32位 hex（接受 16 或 32 位入站 ID）
 spanId     := trace.NewSpanId()    // 16位 hex
 ```
 
@@ -909,10 +909,10 @@ resp, err = client.Do(req)
 
 | Header | 方向 | 格式 | 说明 |
 |--------|------|------|------|
-| `X-B3-TraceId` | 入站 / 出站 / 响应 | 32位 hex | 全链路唯一 ID |
+| `X-B3-TraceId` | 入站 / 出站 / 响应 | 16或32位 hex | 全链路唯一 ID |
 | `X-B3-SpanId` | 入站 / 出站 | 16位 hex | 入站时作为 ParentSpanId，出站时传自己的 SpanId |
 | `X-B3-Sampled` | 入站 / 出站 | `"1"` / `"0"` | 采样标志，默认 `"1"` |
-| `X-Request-Id` | 入站 / 响应 | 32位 hex | 兼容网关，可用作 TraceID |
+| `X-Request-Id` | 入站 / 响应 | 16或32位 hex | 兼容网关，可用作 TraceID |
 
 #### 三跳调用链完整示意
 
@@ -969,7 +969,7 @@ func callStockService(ctx context.Context, skuID string) error {
 
 1. **中间件注册顺序**：`TraceMiddleware` 必须在 Logger 中间件**之前**注册。
 2. **`GetInstanceId()` 只调用一次**：服务启动时调用一次后传入中间件，避免每次请求重新读取。
-3. **TraceID 格式校验**：`Extract` 内部对入站 Header 做"32位合法 hex"格式验证，格式不符时自动生成新 ID。
+3. **TraceID 格式校验**：`Extract` 内部对入站 Header 做"16或32位合法 hex"格式验证，格式不符时自动生成新 ID。
 4. **K8s 环境**：Pod 的 `HOSTNAME` 即为 Pod 名称，`instance_id` 字段可精确定位到具体 Pod。
 
 ---
