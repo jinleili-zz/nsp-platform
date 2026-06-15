@@ -1,12 +1,12 @@
 # Config 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/config`
+> 包路径：`github.com/jinleili-zz/nsp-platform/config`
 
 ## 功能说明
 
 Config 模块解决以下问题：
 
-- **统一配置加载**：支持 YAML、JSON、TOML 等多种格式
+- **统一配置加载**：支持 YAML、JSON、TOML、HCL、ENV、Properties 等多种格式
 - **环境变量覆盖**：通过前缀自动绑定环境变量，便于容器化部署
 - **默认值设置**：减少配置文件冗余，提供合理默认值
 - **热更新支持**：监听配置文件变化，自动重载并触发回调
@@ -97,7 +97,7 @@ import (
     "fmt"
     "time"
 
-    "github.com/paic/nsp-common/pkg/config"
+    "github.com/jinleili-zz/nsp-platform/config"
 )
 
 // 配置结构体（字段标签使用 mapstructure）
@@ -123,8 +123,10 @@ type RedisConfig struct {
 }
 
 type LogConfig struct {
-    Level  string `mapstructure:"level"`
-    Format string `mapstructure:"format"`
+    Level       string   `mapstructure:"level"`
+    Format      string   `mapstructure:"format"`
+    ServiceName string   `mapstructure:"service_name"`
+    OutputPaths []string `mapstructure:"output_paths"`
 }
 
 type AppConfig struct {
@@ -202,8 +204,8 @@ package main
 import (
     "sync"
 
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 var (
@@ -304,8 +306,8 @@ func loadWithPaths() (*AppConfig, error) {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func initLogger(cfg LogConfig) error {
@@ -324,8 +326,8 @@ func initLogger(cfg LogConfig) error {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/lock"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/lock"
 )
 
 func initLockClient(cfg RedisConfig) (lock.Client, error) {

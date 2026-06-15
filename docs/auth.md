@@ -1,6 +1,6 @@
 # Auth 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/auth`
+> 包路径：`github.com/jinleili-zz/nsp-platform/auth`
 
 ## 功能说明
 
@@ -32,6 +32,10 @@ type CredentialStore interface {
     // 找不到返回 (nil, nil)；出错返回 (nil, err)
     GetByAK(ctx context.Context, ak string) (*Credential, error)
 }
+
+// MemoryStore 内存凭证存储，线程安全，支持运行时新增凭证
+// NewMemoryStore(creds []*Credential) *MemoryStore
+// MemoryStore.Add(cred *Credential)  // 运行时注册/覆盖凭证
 ```
 
 ### Nonce 存储接口
@@ -80,6 +84,35 @@ func NewVerifier(store CredentialStore, nonces NonceStore, cfg *VerifierConfig) 
 func (v *Verifier) Verify(req *http.Request) (*Credential, error)
 ```
 
+### 中间件与辅助函数
+
+```go
+// AKSKAuthMiddleware 创建 Gin 鉴权中间件
+// 默认认证失败返回 JSON：{"code": <status>, "message": <error>}
+func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFunc
+
+// CredentialFromGin 从 gin.Context 获取已验证的凭证
+func CredentialFromGin(c *gin.Context) (*Credential, bool)
+
+// ContextWithCredential 把凭证写入标准 context.Context
+func ContextWithCredential(ctx context.Context, cred *Credential) context.Context
+
+// CredentialFromContext 从标准 context.Context 获取凭证
+func CredentialFromContext(ctx context.Context) (*Credential, bool)
+
+// ErrorToHTTPStatus 将认证错误映射为 HTTP 状态码
+func ErrorToHTTPStatus(err error) int
+
+// HTTPStatusFromError ErrorToHTTPStatus 的别名，便于中间件使用
+func HTTPStatusFromError(err error) int
+
+// NewSkipperByPath 按完整路径跳过认证
+func NewSkipperByPath(paths ...string) func(*gin.Context) bool
+
+// NewSkipperByPathPrefix 按路径前缀跳过认证
+func NewSkipperByPathPrefix(prefixes ...string) func(*gin.Context) bool
+```
+
 ---
 
 ## 配置项
@@ -89,7 +122,7 @@ func (v *Verifier) Verify(req *http.Request) (*Credential, error)
 | 字段名 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `TimestampTolerance` | `time.Duration` | `5 * time.Minute` | 时间戳最大偏差（客户端与服务端时钟差） |
-| `NonceTTL` | `time.Duration` | `15 * time.Minute` | Nonce 缓存时间（防重放窗口） |
+| `NonceTTL` | `time.Duration` | `15 * time.Minute` | Nonce 防重放窗口；`MemoryNonceStore` 实际以 2x TTL 保留在内存，后台每 5 分钟清理 |
 
 ### MiddlewareOption
 
@@ -109,7 +142,7 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -171,7 +204,7 @@ import (
     "net/http"
     "strings"
 
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -229,7 +262,7 @@ import (
     "net/http"
 
     "github.com/go-resty/resty/v2"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -297,9 +330,9 @@ signature = hex(HMAC-SHA256(SecretKey, StringToSign))
 ```go
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/auth"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func orderHandler(c *gin.Context) {
@@ -360,6 +393,16 @@ func (s *OrderService) CreateOrder(ctx context.Context, req CreateOrderRequest) 
 - **Nonce 存储选型**：单实例用 MemoryNonceStore，多实例必须用 Redis
 - **凭证缓存**：生产环境建议实现带缓存的 CredentialStore
 - **Body 大小限制**：默认最大 10MB，超大请求考虑分片或异步
+- **Nonce 保留时间**：`MemoryNonceStore` 内部以 2x TTL 保留 nonce，后台每 5 分钟清理一次
+
+### 中间件行为
+
+- **默认错误响应**：`AKSKAuthMiddleware` 认证失败时默认返回 JSON：
+  ```json
+  { "code": 401, "message": "signature does not match" }
+  ```
+  可通过 `MiddlewareOption.OnAuthFailed` 自定义。
+- **凭证注入**：认证通过后，凭证会同时写入 `gin.Context` 和请求的 `context.Context`，Handler 中可用 `auth.CredentialFromGin(c)` 或 `auth.CredentialFromContext(ctx)` 获取。
 
 ### 常见错误
 
@@ -394,3 +437,4 @@ signer.Sign(req)  // 最后调用
 | `ErrNonceReused` | 401 | Nonce 已被使用（重放攻击） |
 | `ErrAKNotFound` | 401 | AK 不存在或已禁用 |
 | `ErrSignatureMismatch` | 401 | 签名不匹配 |
+| `ErrBodyTooLarge` | 500 | 请求体超过 `MaxRequestBodySize`（默认 10MB） |
