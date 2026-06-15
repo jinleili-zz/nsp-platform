@@ -1,6 +1,6 @@
 # Logger 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/logger`
+> 包路径：`github.com/jinleili-zz/nsp-platform/logger`
 
 ## 功能说明
 
@@ -36,19 +36,17 @@ type Logger interface {
     With(args ...any) Logger           // 附加固定字段
     WithGroup(name string) Logger      // 字段分组
     WithContext(ctx context.Context) Logger  // 从 Context 提取字段
+    Sugar() SugaredLogger              // 获取 printf 风格视图（见 SugaredLogger）
 
     // 管理方法
     Sync() error                       // 刷新缓冲区
     SetLevel(level string) error       // 动态设置级别
     GetLevel() string                  // 获取当前级别
     Handler() slog.Handler             // 获取底层 Handler
-
-    // 分类访问（用于多类别日志场景）
-    Access() Logger                    // 访问日志
-    Platform() Logger                  // 平台日志
-    Business() Logger                  // 业务日志
 }
 ```
+
+> **注意：分类日志（Access / Platform / Business）不是 `Logger` 接口的方法**，而是包级函数：`logger.Access()`、`logger.Platform()`、`logger.Business()`（另见 `logger.Biz()`、`logger.ForCategory()`）。需要 `InitMultiCategory` 初始化后才生效；未初始化时它们退化为返回全局 Logger。详见下文「多类别日志模式」。
 
 ---
 
@@ -63,9 +61,9 @@ type Logger interface {
 | `ServiceName` | `string` | **必填** | 服务名称，每条日志都会携带 |
 | `OutputPaths` | `[]string` | `["stdout"]` | 输出目标：stdout/stderr/文件路径 |
 | `Outputs` | `[]OutputConfig` | `nil` | 高级多输出配置（与 OutputPaths 互斥） |
-| `Rotation` | `*RotationConfig` | 见下表 | 日志轮转配置 |
-| `EnableCaller` | `bool` | `true` | 是否记录调用位置 |
-| `EnableStackTrace` | `bool` | `true` | Error 级别是否记录堆栈 |
+| `Rotation` | `*RotationConfig` | `nil` | 日志轮转配置（仅在输出到文件时生效；`DefaultConfig`/`MultiOutputConfig` 等预设会预填） |
+| `EnableCaller` | `bool` | `false` | 是否记录调用位置（结构体零值为 `false`；`DefaultConfig` 等预设构造器设为 `true`） |
+| `EnableStackTrace` | `bool` | `false` | Error 级别是否记录堆栈（结构体零值为 `false`；`DefaultConfig` 等预设构造器设为 `true`） |
 | `Development` | `bool` | `false` | 开发模式（彩色输出、详细堆栈） |
 | `Sampling` | `*SamplingConfig` | 见下表 | 采样配置（高吞吐场景） |
 
@@ -86,6 +84,27 @@ type Logger interface {
 | `Initial` | `int` | `100` | 每秒完整输出的日志条数 |
 | `Thereafter` | `int` | `10` | 超出后每 N 条输出一条 |
 
+> **说明**：`Config.applyDefaults()` 仅在字段为零值时补 `Level`（`info`）、`Format`（`json`）、`OutputPaths`（`["stdout"]`），**不会**补 `EnableCaller` / `EnableStackTrace` / `Rotation`。直接 `&Config{ServiceName: "xxx"}` 构造时这三项均为零值/nil；若需开启，请使用下表的预设构造器或显式赋值。
+
+### 预设构造器
+
+推荐用预设构造器，避免逐字段手填：
+
+| 函数 | 适用场景 | 关键差异 |
+|------|----------|----------|
+| `DefaultConfig(name)` | 生产环境（单输出） | JSON / info / 开启 sampling 与轮转 / EnableCaller+StackTrace=true |
+| `DevelopmentConfig(name)` | 本地开发 | console / debug / **关闭** sampling 与轮转 / Development=true |
+| `MultiOutputConfig(name, file)` | 同时输出到控制台与文件 | stdout(console) + file(json+轮转) |
+| `ResolveConfig(name, mode)` | 按环境变量切换 | `mode` 为 `"prod"`/`"production"` 用 `DefaultConfig`，其余用 `DevelopmentConfig` |
+
+```go
+// 根据 LOG_MODE 环境变量选择预设
+cfg := logger.ResolveConfig("order-service", os.Getenv("LOG_MODE"))
+if err := logger.Init(cfg); err != nil {
+    panic(err)
+}
+```
+
 ---
 
 ## 快速使用
@@ -98,7 +117,7 @@ package main
 import (
     "context"
 
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func main() {
@@ -133,7 +152,7 @@ func main() {
 package main
 
 import (
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func main() {
@@ -171,6 +190,16 @@ func main() {
 }
 ```
 
+**多类别预设构造器**：除 `FileMultiCategoryConfig` 外，还提供：
+
+| 函数 | 说明 |
+|------|------|
+| `DefaultMultiCategoryConfig(name)` | 三类全部输出到 stdout（JSON） |
+| `DevelopmentMultiCategoryConfig(name)` | 三类全部输出到 stdout（console/debug，Development=true） |
+| `FileMultiCategoryConfig(name, dir)` | 三类分别写到 `access.log` / `platform.log` / `app.log` |
+
+**便捷访问**：`logger.Biz()` 是 `logger.Business()` 的别名；`logger.ForCategory(CategoryAccess)` 等可按枚举动态选择类别。初始化多类别后，全局 Logger（`GetLogger()`）会指向 Business Logger，保证 `logger.Info()` 与 `logger.Business().Info()` 行为一致。
+
 ---
 
 ## 与其他模块集成
@@ -180,8 +209,8 @@ func main() {
 ```go
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func setupRouter() *gin.Engine {
@@ -209,7 +238,7 @@ import (
     "time"
 
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func accessLogMiddleware() gin.HandlerFunc {
@@ -229,6 +258,80 @@ func accessLogMiddleware() gin.HandlerFunc {
         })
     }
 }
+```
+
+### 使用 AccessLogConfig 配置访问日志中间件
+
+`AccessLogConfig` 提供给框架中间件适配器（Gin/Echo/Fiber 等）使用的配置项。注意：底层 `LogAccess` **不直接消费** 此配置，需由中间件适配器在构造 `AccessLogEntry` 时应用。
+
+```go
+type AccessLogConfig struct {
+    SkipPaths           []string      // 跳过日志的路径（如健康检查）
+    SlowRequestThreshold time.Duration // 慢请求阈值，超过则即使成功也记 warn（0=关闭）
+    IncludeQuery        bool          // 是否记录查询串（默认 false，避免泄露敏感数据）
+    IncludeUserAgent    bool          // 是否记录 User-Agent（默认 true）
+    IncludeReferer      bool          // 是否记录 Referer（默认 false）
+}
+```
+
+`DefaultAccessLogConfig()` 返回带健康检查路径白名单（`/health`、`/healthz`、`/ready`、`/readyz`、`/metrics`、`/favicon.ico`）的默认配置。
+
+---
+
+## SugaredLogger（printf 风格日志）
+
+除结构化方法外，模块提供 printf 风格的 `SugaredLogger` 接口，可通过 `Logger.Sugar()` 或全局便捷函数使用：
+
+```go
+// 接口（节选）
+type SugaredLogger interface {
+    Debugf(format string, args ...any)
+    Infof(format string, args ...any)
+    Warnf(format string, args ...any)
+    Errorf(format string, args ...any)
+    Fatalf(format string, args ...any)
+
+    DebugContextf(ctx context.Context, format string, args ...any)
+    InfoContextf(ctx context.Context, format string, args ...any)
+    WarnContextf(ctx context.Context, format string, args ...any)
+    ErrorContextf(ctx context.Context, format string, args ...any)
+
+    With(keysAndValues ...any) SugaredLogger
+}
+```
+
+对应的包级便捷函数（直接调用全局 Logger）：
+
+```go
+logger.Infof("服务启动于 :%d", 8080)
+logger.WarnContextf(ctx, "重试第 %d 次", retry)
+```
+
+> **建议**：新代码优先使用结构化的 `Info(msg, key, val)` 形式，便于查询与聚合；`SugaredLogger` 适合动态拼接消息或迁移存量 `fmt` 日志。
+
+---
+
+## Context 日志工具
+
+除 `*Context` 系列方法外，模块还提供以下 Context 工具：
+
+| 函数 | 说明 |
+|------|------|
+| `ContextWithTraceID(ctx, id)` | 将 trace_id 写入 Context |
+| `ContextWithSpanID(ctx, id)` | 将 span_id 写入 Context |
+| `ContextWithLogger(ctx, l)` | 将带字段的 Logger 放入 Context，供下游复用 |
+| `TraceIDFromContext(ctx)` | 提取 trace_id（不存在返回空串） |
+| `SpanIDFromContext(ctx)` | 提取 span_id（不存在返回空串） |
+| `FromContext(ctx)` | 取出 Context 中的 Logger；未设置则返回全局 Logger |
+
+```go
+// 在入口绑定带字段的 logger，调用链中复用
+orderLogger := logger.With(FieldModule, "order")
+ctx = logger.ContextWithLogger(ctx, orderLogger)
+
+// 下游任意位置取出
+l := logger.FromContext(ctx)
+l.Info("处理订单", "order_id", "ORD-001")
 ```
 
 ---
@@ -279,6 +382,7 @@ logger.Business().Info("订单创建成功",
 ### 性能提示
 
 - 生产环境务必启用 Sampling，高 QPS 下可显著降低 I/O 压力
+- **Error 及以上级别不受采样影响**：实现上通过 `errorExcludeSamplerCore` 将 Error 级别旁路到原始 Core，确保关键错误绝不丢失
 - 使用 `With()` 预绑定固定字段，避免重复创建
 - Error 级别的 StackTrace 开销较大，按需开启
 
@@ -308,7 +412,7 @@ func main() {
 
 - 不要记录敏感信息（密码、密钥、身份证号等）
 - 生产环境关闭 `IncludeQuery`，避免 URL 参数泄露
-- 日志文件权限应限制为 `0600`
+- 文件输出经由 lumberjack 创建，**默认权限为 `0644`**（当前模块未暴露权限配置项）。如需更严格的 `0600`，建议通过部署侧的目录 umask 或外层日志采集代理统一收敛
 
 ---
 
@@ -323,26 +427,42 @@ const (
     FieldUserID     = "user_id"      // 用户 ID
     FieldRequestID  = "request_id"   // 请求 ID
     FieldModule     = "module"       // 模块名
-    FieldError      = "error"        // 错误信息
+    FieldMethod     = "method"       // 方法/函数名
+    FieldPath       = "path"         // 请求路径或 RPC 方法路径
+    FieldCode       = "code"         // 响应码或错误码
     FieldLatencyMS  = "latency_ms"   // 延迟(ms)
+    FieldError      = "error"        // 错误信息
+    FieldPeerAddr   = "peer_addr"    // 对端地址（客户端 IP / 下游服务地址）
 )
 
 // HTTP 访问日志字段
 const (
-    FieldHTTPMethod   = "http_method"     // HTTP 方法
-    FieldHTTPPath     = "http_path"       // HTTP 路径
-    FieldHTTPStatus   = "http_status"     // HTTP 状态码
-    FieldHTTPLatency  = "http_latency_ms" // HTTP 延迟
-    FieldClientIP     = "client_ip"       // 客户端 IP
-    FieldUserAgent    = "user_agent"      // User-Agent
+    FieldHTTPMethod    = "http_method"     // HTTP 方法
+    FieldHTTPPath      = "http_path"       // HTTP 路径
+    FieldHTTPStatus    = "http_status"     // HTTP 状态码
+    FieldHTTPLatency   = "http_latency_ms" // HTTP 延迟
+    FieldHTTPQuery     = "http_query"      // HTTP 查询串（敏感，生产慎用）
+    FieldClientIP      = "client_ip"       // 客户端 IP
+    FieldUserAgent     = "user_agent"      // User-Agent
+    FieldRequestSize   = "request_size"    // 请求体大小(字节)
+    FieldResponseSize  = "response_size"   // 响应体大小(字节)
+    FieldReferer       = "referer"         // Referer
 )
 
 // 平台日志字段
 const (
-    FieldComponent  = "component"   // 组件名
-    FieldTaskType   = "task_type"   // 任务类型
-    FieldTaskID     = "task_id"     // 任务 ID
-    FieldQueue      = "queue"       // 队列名
-    FieldRetryCount = "retry_count" // 重试次数
+    FieldComponent   = "component"    // 组件名
+    FieldTaskType    = "task_type"    // 任务类型
+    FieldTaskID      = "task_id"      // 任务 ID
+    FieldQueue       = "queue"        // 队列名
+    FieldWorkerID    = "worker_id"    // Worker 标识
+    FieldRetryCount  = "retry_count"  // 重试次数
+    FieldWorkflowID  = "workflow_id"  // 工作流/ Saga 实例 ID
+    FieldStepName    = "step_name"    // 工作流步骤名
+)
+
+// 日志分类字段
+const (
+    FieldCategory = "category"        // 日志类别：access / platform / business
 )
 ```
