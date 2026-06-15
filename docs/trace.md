@@ -1,6 +1,6 @@
 # Trace 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/trace`
+> 包路径：`github.com/jinleili-zz/nsp-platform/trace`
 
 ## 功能说明
 
@@ -38,15 +38,19 @@ type TraceContext struct {
     Sampled      bool     // 是否采样
 }
 
+// TraceContext 方法
+func (tc *TraceContext) IsRoot() bool
+func (tc *TraceContext) LogFields() map[string]string
+
 // Context 操作
 func ContextWithTrace(ctx context.Context, tc *TraceContext) context.Context
 func TraceFromContext(ctx context.Context) (*TraceContext, bool)
-func MustTraceFromContext(ctx context.Context) *TraceContext  // 不存在返回空结构体
+func MustTraceFromContext(ctx context.Context) *TraceContext  // 不存在返回空结构体，不 panic
 
 // ID 生成
-func NewTraceID() string      // 生成 32 位 hex TraceID（接受 16 或 32 位入站 ID）
+func NewTraceID() string      // 生成 32 位 hex TraceID
 func NewSpanId() string       // 生成 16 位 hex SpanID
-func GetInstanceId() string   // 获取实例 ID（HOSTNAME 环境变量）
+func GetInstanceId() string   // 获取实例 ID（优先 HOSTNAME，其次 os.Hostname()，失败返回 "unknown"）
 
 // HTTP 传播
 func Extract(r *http.Request, instanceId string) *TraceContext
@@ -58,7 +62,17 @@ func TraceMiddleware(instanceId string) gin.HandlerFunc
 func TraceFromGin(c *gin.Context) (*TraceContext, bool)
 
 // HTTP 客户端
+type TracedClient
 func NewTracedClient(inner *http.Client) *TracedClient
+func (c *TracedClient) Do(req *http.Request) (*http.Response, error)
+func (c *TracedClient) Get(ctx context.Context, url string) (*http.Response, error)
+func (c *TracedClient) Post(ctx context.Context, url string, contentType string, body io.Reader) (*http.Response, error)
+func (c *TracedClient) Client() *http.Client
+
+// 消息队列 / 异步任务传播
+func MetadataFromContext(ctx context.Context) map[string]string
+func MetadataFromTraceContext(tc *TraceContext) map[string]string
+func TraceFromMetadata(metadata map[string]string, instanceId string) *TraceContext
 ```
 
 ---
@@ -85,8 +99,8 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func main() {
@@ -138,7 +152,7 @@ import (
     "fmt"
     "io"
 
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func callDownstream(ctx context.Context) error {
@@ -165,7 +179,7 @@ func callDownstream(ctx context.Context) error {
 import (
     "net/http"
 
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func manualInject(ctx context.Context) {
@@ -183,6 +197,31 @@ func manualInject(ctx context.Context) {
     // X-B3-TraceId: <tc.TraceID>
     // X-B3-SpanId:  <tc.SpanId>
     // X-B3-Sampled: 1
+}
+```
+
+### 消息队列 / 异步任务透传
+
+```go
+import (
+    "context"
+
+    "github.com/jinleili-zz/nsp-platform/trace"
+)
+
+// 发布侧：将当前 context 中的 trace 信息转为 metadata
+func publishTask(ctx context.Context) map[string]string {
+    return trace.MetadataFromContext(ctx)
+}
+
+// 消费侧：从 metadata 恢复 TraceContext，并生成新的 SpanId
+func consumeTask(metadata map[string]string) {
+    tc := trace.TraceFromMetadata(metadata, trace.GetInstanceId())
+    if tc == nil {
+        return
+    }
+    ctx := trace.ContextWithTrace(context.Background(), tc)
+    // 后续处理使用 ctx
 }
 ```
 
