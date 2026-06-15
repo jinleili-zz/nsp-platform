@@ -115,6 +115,7 @@ func (b *SagaBuilder) Build() (*SagaDefinition, error)
 | `CompensateMethod` | `string` | 补偿操作 HTTP 方法 |
 | `CompensateURL` | `string` | 补偿操作 URL（支持模板） |
 | `CompensatePayload` | `map[string]any` | 补偿操作请求体（支持模板） |
+| `AuthAK` | `string` | 可选，非空时启用 NSP-HMAC-SHA256 签名，SK 通过 `CredentialStore` 解析 |
 | `MaxRetry` | `int` | 最大重试次数（默认 3） |
 
 ### 异步步骤额外配置
@@ -427,7 +428,7 @@ func submitAndWait(engine *saga.Engine, ctx context.Context, def *saga.SagaDefin
 
 说明：
 
-- `Submit` 适合“先提交、后观测”的异步接入方式，返回成功只表示事务已入库。
+- `Submit` 适合“先提交、后观测”的异步接入方式，返回成功只表示事务已入库。当配置了 `CredentialStore` 时，`Submit` 会对非空 `AuthAK` 做前置校验（解析凭证并确认已启用），失败则直接拒绝提交；提交后凭证变化仍可能导致后续签名失败。
 - `SubmitAndWait` 适合调用方需要当前请求直接拿到最终结果的场景。
 - `Query` 在事务不存在时返回 `ErrTransactionNotFound`；调用方应使用 `errors.Is(err, saga.ErrTransactionNotFound)` 判断。
 - `SubmitAndWait` 只控制当前调用的提交与等待生命周期；事务自身超时仍由 `WithTimeout` / `TimeoutSec` 决定。
@@ -464,13 +465,15 @@ CREATE TABLE saga_transactions (
     finished_at     TIMESTAMPTZ,
     timeout_at      TIMESTAMPTZ,
     retry_count     INT          NOT NULL DEFAULT 0,
-    last_error      TEXT
+    last_error      TEXT,
+    locked_by       VARCHAR(128),
+    locked_until    TIMESTAMPTZ
 );
 
 -- 步骤表
 CREATE TABLE saga_steps (
     id                  VARCHAR(64)  PRIMARY KEY,
-    transaction_id      VARCHAR(64)  NOT NULL REFERENCES saga_transactions(id),
+    transaction_id      VARCHAR(64)  NOT NULL REFERENCES saga_transactions(id) ON DELETE CASCADE,
     step_index          INT          NOT NULL,
     name                VARCHAR(128) NOT NULL,
     step_type           VARCHAR(20)  NOT NULL,
@@ -482,7 +485,9 @@ CREATE TABLE saga_steps (
     compensate_method   VARCHAR(10)  NOT NULL,
     compensate_url      TEXT         NOT NULL,
     compensate_payload  JSONB,
+    auth_ak             TEXT         NOT NULL DEFAULT '',
     poll_url            TEXT,
+    poll_method         VARCHAR(10)  DEFAULT 'GET',
     poll_interval_sec   INT          DEFAULT 5,
     poll_max_times      INT          DEFAULT 60,
     poll_count          INT          NOT NULL DEFAULT 0,
@@ -490,16 +495,19 @@ CREATE TABLE saga_steps (
     poll_success_value  TEXT,
     poll_failure_path   TEXT,
     poll_failure_value  TEXT,
+    next_poll_at        TIMESTAMPTZ,
     retry_count         INT          NOT NULL DEFAULT 0,
     max_retry           INT          NOT NULL DEFAULT 3,
     last_error          TEXT,
+    started_at          TIMESTAMPTZ,
+    finished_at         TIMESTAMPTZ,
     UNIQUE (transaction_id, step_index)
 );
 
 -- 轮询任务表
 CREATE TABLE saga_poll_tasks (
     id              BIGSERIAL    PRIMARY KEY,
-    step_id         VARCHAR(64)  NOT NULL REFERENCES saga_steps(id),
+    step_id         VARCHAR(64)  NOT NULL REFERENCES saga_steps(id) ON DELETE CASCADE,
     transaction_id  VARCHAR(64)  NOT NULL,
     next_poll_at    TIMESTAMPTZ  NOT NULL,
     locked_until    TIMESTAMPTZ,
@@ -507,6 +515,11 @@ CREATE TABLE saga_poll_tasks (
     UNIQUE (step_id)
 );
 ```
+
+> 表结构与 `saga/migrations/saga.sql` 保持一致，补充说明：
+> - `saga_transactions.locked_by` / `locked_until` 是多实例协调的分布式锁字段，由协调器在抢占事务时写入，业务无需关心。
+> - `saga_steps.auth_ak` 非空时，步骤出站请求通过 `Config.CredentialStore` 解析 SK 并执行 NSP-HMAC-SHA256 签名。
+> - 子表（`saga_steps`、`saga_poll_tasks`）对外键配置了 `ON DELETE CASCADE`，删除事务/步骤会级联清理。
 
 ---
 
