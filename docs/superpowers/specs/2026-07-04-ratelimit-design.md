@@ -19,6 +19,7 @@
 3. 作为平台/库，不持有配置文件，提供 API 给下游应用调用
 4. **双层限流**：pre-auth 层（Auth 之前）按端点 / IP 做粗粒度防护，保护认证接口本身；post-auth 层（Auth 之后）按已认证 AccessKey 做精确配额
 5. pre-auth 阶段的 source 未经签名验证、**不可信**，仅用于体积防护；按租户的精确配额必须由 post-auth 层基于已认证 AK 执行
+6. **活跃桶按 TTL 回收**：pre-auth 按 client IP 懒创建的桶在 IP 不再访问时必须可回收，避免内存泄漏；本地实现按空闲 TTL 过期回收，默认 10min、可关闭
 
 ## API 设计
 
@@ -61,6 +62,9 @@ type Config struct {
     Enabled  bool  `mapstructure:"enabled"`
     PreAuth  *PhaseConfig `mapstructure:"pre_auth"`   // nil = 不启用 pre-auth 层
     PostAuth *PhaseConfig `mapstructure:"post_auth"`  // nil = 不启用 post-auth 层
+    // 活跃桶空闲回收 TTL（详见「活跃桶回收」一节）。
+    // 零值（未配置）→ 归一化为默认 10min；正值 → 用该值；负值 → 显式关闭回收
+    BucketIdleTTL time.Duration `mapstructure:"bucket_idle_ttl"`
     // 仅代码注入，不参与 mapstructure 反序列化
     // nil 时 pre/post 各自使用默认提取器
     PreAuthSourceExtractor  SourceExtractor
@@ -79,7 +83,7 @@ func New(cfg Config) (*RateLimiter, error)                   // 校验失败（r
 func (l *RateLimiter) GinPreAuthMiddleware() gin.HandlerFunc  // 注册在 Auth 之前
 func (l *RateLimiter) GinPostAuthMiddleware() gin.HandlerFunc // 注册在 Auth 之后
 func (l *RateLimiter) Reload(cfg Config) error               // 热更新；先校验后替换（见下）
-func (l *RateLimiter) Close() error                          // 预留 Redis 连接关闭
+func (l *RateLimiter) Close() error                          // 停止 localStore 的 cleanup goroutine；预留 Redis 连接关闭
 ```
 
 `Reload` 的原子性契约：**先对全部新规则做校验，任一条非法即返回 error 且不动现有状态**；校验通过后构建新的规则表与 limiter 视图，再一次性原子替换。失败时旧配置完全保持生效。
@@ -110,17 +114,44 @@ type Store interface {
 - 未来新增 `NewWithStore(store Store, cfg Config)` 支持注入 Redis 实现
 - **key 为内容寻址**：`rl:<phase>:<source>:<endpoint>`，而非规则索引——保证规则重排后桶的语义稳定（分布式 Store 通常不清空）
 
-**`GetLimiter` 更新契约（实现必须遵守）**：对同一 `key`，若传入的 `rate`/`burst` 与该 key 现有 limiter 不同，必须更新其参数（`localStore` 用 `rate.Limiter.SetLimit`/`SetBurst`）并保留已累积令牌——否则 `Reload` 改了某规则的 rate 会被忽略。故 key 不含 rate/burst，靠此契约传播变更。
+**`GetLimiter` 更新契约（实现必须遵守）**：对同一 `key`，若传入的 `rate`/`burst` 与该 key 现有 limiter 不同，必须更新其参数（`localStore` 用 `rate.Limiter.SetLimit`/`SetBurst`）并保留已累积令牌——否则 `Reload` 改了某规则的 rate 会被忽略。故 key 不含 rate/burst，靠此契约传播变更。此外每次 `GetLimiter` 命中（含新建）必须刷新该桶的 `lastUsed`，供 TTL 回收判定活跃度（见「活跃桶回收」）。
 
 **`localStore` 并发模型**（pre-auth 的 source 含动态 client IP，无法在 `New`/`Reload` 时穷举预创建，必须支持懒创建）：
 
 - **规则表**：`atomic.Pointer[compiledRules]` 持有编译后的规则数组；`Reload` 构建新表后原子替换，热路径无锁读
-- **活跃 limiter**：`sync.Map[string]*rate.Limiter`，按内容寻址 key 存放；`GetLimiter` 用 `LoadOrStore` 懒创建首次出现的 key（如新 client IP），并按上面的契约更新已有桶的 rate/burst
+- **活跃 limiter**：`sync.Map[string]*bucketEntry`（`bucketEntry` 见「活跃桶回收」），按内容寻址 key 存放；`GetLimiter` 用 `LoadOrStore` 懒创建首次出现的 key（如新 client IP），并按上面的契约更新已有桶的 rate/burst、刷新 `lastUsed`
 - `Reload` 不清空 `sync.Map`，仅替换规则表；rate/burst 变化的桶按契约 `SetLimit/SetBurst` 原地更新（保留累积令牌，不打断在途流量）
 
 > 这样 post-auth 的有限 AK 集与 pre-auth 的无限 IP 集走同一套懒创建路径，无需分别处理。
 
 > 命名说明：本设计的"本地默认 + 可注入分布式 Store"是 nsp-platform 中**新引入**的后端切换模式（`lock` 包仅有 `Client`/`Lock` 且只支持 Redis、无本地后端，不构成可套用的先例）。
+
+**活跃桶回收（TTL）**
+
+pre-auth 的 source 含动态 client IP，集合可能无界（公网伪造 / NAT / 一次性访问）。若活跃桶只懒创建、永不删除，则不再访问的 IP 其桶会永久驻留 → 内存泄漏。`localStore` 按 TTL 回收空闲桶：
+
+- **数据结构**：`sync.Map` 的 value 从裸 `*rate.Limiter` 包一层 `bucketEntry`：
+
+  ```go
+  type bucketEntry struct {
+      limiter  *rate.Limiter
+      lastUsed atomic.Int64  // unix nano；GetLimiter 热路径 atomic.Store，回收扫描 atomic.Load，无锁
+  }
+  ```
+
+- **回收机制**：`BucketIdleTTL > 0` 时，`New` 启动一个 cleanup goroutine，按 `interval = TTL/2` 周期扫描 `sync.Map`，删除 `lastUsed < now - TTL` 的桶（`Range` + `Delete`，sync.Map 保证并发安全）。`GetLimiter` 每次命中（含新建）刷新 `lastUsed`，故活跃桶不会被误删；与并发 `Delete` 的竞态由 `LoadOrStore` 自然兜底（被删后下次重建）。
+- **配置语义**（`Config.BucketIdleTTL`）：
+  - 零值（未配置）→ `New`/`Reload` 归一化为默认 `10 * time.Minute`（**开箱即安全**，防"忘了配仍泄漏"）
+  - 正值 → 按该 TTL 回收
+  - 负值（如 `-1s`）→ 显式关闭回收（不启动 cleanup goroutine，保持"永不删除"行为）
+
+  > 用负值而非 `0` 作关闭 sentinel：mapstructure 下"未配置"与"显式 0"同为零值、无法区分，负值无歧义。
+- **生命周期**：cleanup goroutine 在 `New` 时启动、`Close()` 时通过 `stopCh` 停止——`Close` 因此从"预留 Redis 关闭"获得实际职责。
+- **影响范围**：
+  - 与 `Reload` 的交互——Reload 不清空 `sync.Map`；若 `BucketIdleTTL` 发生变化，停止旧 cleanup goroutine 并按新值（含零值归一化）决定是否启动新的、按 `TTL/2` 重算 interval
+  - 两层统一生效——localStore 为两层共用，post-auth 的 AK 桶空闲超 TTL 也会被删（AK 集合有限、影响可忽略；下次该 AK 来重建，令牌从满桶开始，偏宽松不误拒）
+  - **key 不变**——仍是 `rl:<phase>:<source>:<endpoint>`
+- **扫描间隔不暴露配置**：内部取 `TTL/2`，权衡回收及时性与扫描开销（条目数与不同 source 数成正比），避免配置项膨胀
 
 ### Source 提取器
 
@@ -224,6 +255,9 @@ pre_auth:
 - **规则未配置 Burst（零值）**：默认取 `Rate`
 - **Burst < Rate**：修正为 `Rate`（至少 1 秒容量）
 - **rate < 0 / rate == 0 / burst <= 0**：`New`/`Reload` 返回 error，拒绝构建
+- **`BucketIdleTTL` 未配置（零值）**：归一化为默认 10min（开箱即安全，启动 cleanup goroutine）
+- **`BucketIdleTTL` 为负值**：显式关闭回收，cleanup goroutine 不启动
+- **被回收的桶再次访问**：`GetLimiter` 重建，令牌从满桶开始（令牌桶语义偏宽松，不会误拒）
 
 ## 中间件流程
 
@@ -302,6 +336,7 @@ Retry-After: 1
 # 应用的 config.yaml
 ratelimit:
   enabled: true
+  bucket_idle_ttl: "10m"     # 活跃桶空闲 10min 回收；负值如 "-1s" 关闭；不写则默认 10min
   pre_auth:
     unauthenticated_policy: "rate_limit"
     skipped_paths:
@@ -396,6 +431,7 @@ func main() {
 | 参数校验 | `rate<0`/`rate==0`/`burst<=0` 在 `New`/`Reload` 报错 |
 | 配置热更新 | `Reload` 先全量校验、再原子替换，返回 error；桶按 `(phase,source,endpoint)` 内容寻址，rate/burst 变更经 SetLimit/SetBurst 原地更新 |
 | 存储抽象 | `Store` 接口；本地规则表 `atomic.Pointer` + 活跃桶 `sync.Map` 懒创建；未来注入 Redis Store |
+| 活跃桶回收 | TTL 过期：`bucketEntry{limiter,lastUsed}` + cleanup goroutine 按 `TTL/2` 扫描删除空闲桶；默认 10min（零值归一化），负值关闭；防 pre-auth 的 IP 维度内存泄漏 |
 | 跳过匹配 | `SkippedPaths` 精确 + `SkippedPathPrefixes` 前缀，按 `URL.Path`，对齐 auth Skipper |
 | 性能代价 | 双层各一次规则匹配 + `Allow`，热路径开销约为单层两倍（分层的必然代价） |
 | 包结构 | 顶层 `ratelimit/` 包（新模式，非套用 lock） |
