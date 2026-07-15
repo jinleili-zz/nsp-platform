@@ -34,7 +34,7 @@
 | 暴露内容 | `RetryCount` + `MaxRetry` | 满足"被 retry 了几次"，且能判断"最后一次尝试"；两者 asynq ctx 里现成 |
 | 语义 | `RetryCount` **0-based** | 直接对齐 `asynq.GetRetryCount`（0 = 首次执行），翻译零转换、无 off-by-one |
 | key 类型 | 私有 `struct{}` | 同 `trace.traceContextKey`，避免 context key 冲突 |
-| `ok` 语义 | `bool` 表示是否注入过 | `false` = 未注入（单测 / 未来 broker 未实现）；handler 兜底成"首次执行" |
+| `ok` 语义 | `bool` 表示信息是否已知 | `false` = 未注入或 broker 未履行注入契约；此时重试次数与上限均未知，handler 必须显式选择降级策略 |
 
 ### 为什么是 context 访问器而非 Task 字段
 
@@ -81,7 +81,8 @@ func ContextWithAttempt(ctx context.Context, info AttemptInfo) context.Context {
 }
 
 // AttemptFromContext 从 ctx 取出尝试信息，供业务 handler 调用。
-// ok=false 表示 ctx 里没有（如单测、或 broker 未注入）；此时应按"首次执行"兜底（RetryCount 视为 0）。
+// ok=false 表示 ctx 里没有可靠的尝试信息（如单测直接调用 handler，或 broker 未注入）。
+// 此时 RetryCount 与 MaxRetry 均未知，调用方不应把返回的零值解释为首次执行。
 func AttemptFromContext(ctx context.Context) (AttemptInfo, bool) {
     info, ok := ctx.Value(attemptCtxKey{}).(AttemptInfo)
     return info, ok
@@ -105,13 +106,14 @@ if retry, ok := asynq.GetRetryCount(ctx); ok {
 }
 ```
 
-asynq 在 handler ctx 里必带 `RetryCount`（正常 `ok=true`）。防御性地，若 `ok=false` 则不注入 → `AttemptFromContext` 返回 `ok=false`，handler 兜底成"首次执行"。
+通过 `Consumer.Start` 正常消费时，asynq processor 会先把单一 `taskMetadata` 注入 handler ctx，`GetRetryCount` 与 `GetMaxRetry` 都从该 metadata 读取，因此二者会同时存在。防御性地，若桥接收到的不是 processor 创建的 ctx（例如测试直接调用 `ServeMux.ProcessTask(context.Background(), task)`），`GetRetryCount` 会返回 `ok=false`，此时不注入 → `AttemptFromContext` 返回 `ok=false`。
 
 ## 语义说明
 
 - **`RetryCount`（0-based）**：`0` = 首次执行（尚未重试）；`1` = 第 1 次重试（第 2 次尝试）。与 `asynq.GetRetryCount` 完全一致，翻译时原样塞、无 +/-1。想要"第几次尝试" = `RetryCount + 1`。
 - **`MaxRetry`**：允许的最大重试次数，与 `asynq.GetMaxRetry` 一致。
 - **判断"最后一次尝试"**：当 `RetryCount >= MaxRetry` 时，本次为最后一次尝试——再失败 asynq 会归档、不再重试。常用于"只在最后一次才走昂贵兜底 / 告警"，避免在还有重试配额时浪费资源。
+- **`ok=false` 表示未知**：不能据此判断是首次还是最后一次尝试，也不能把零值 `AttemptInfo{}` 当作 `RetryCount=0, MaxRetry=0` 的真实信息。符合 `BROKER_SWITCHING.md` 契约的 broker 应始终注入；缺失时由业务根据风险选择“避免漏执行”或“避免提前执行”，并记录契约异常。
 
 ## 业务侧用法
 
@@ -119,26 +121,23 @@ asynq 在 handler ctx 里必带 `RetryCount`（正常 `ok=true`）。防御性�
 consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) error {
     info, ok := taskqueue.AttemptFromContext(ctx)
 
-    var retryCount, maxRetry int
-    if ok {
-        retryCount = info.RetryCount
-        maxRetry = info.MaxRetry
-    }
-
-    // "是不是最后一次尝试"：再失败就归档、不会再重试
-    isLastAttempt := ok && retryCount >= maxRetry
-    if isLastAttempt {
-        // 只在最后一次才做的昂贵兜底 / 告警
+    // 本例选择“不能漏告警”：元数据未知时保守地执行兜底。
+    // 兜底逻辑必须幂等，因为 broker 违约时可能在非末次尝试提前或重复执行。
+    shouldFallback := !ok || info.RetryCount >= info.MaxRetry
+    if shouldFallback {
+        // 最后一次尝试（或 attempt 信息未知）时执行兜底 / 告警
     }
     // ... 正常处理 task.Payload（已解包）
     return nil
 })
 ```
 
+上述 `!ok` 分支是业务策略，不是访问器定义的“最后一次”语义。如果业务要求“绝不能提前执行昂贵操作”，应仅在 `ok && info.RetryCount >= info.MaxRetry` 时执行，同时把 `ok=false` 作为 broker 契约异常上报或返回错误；这种策略可能在元数据缺失时漏掉最终兜底，调用方需明确接受该取舍。
+
 ## 向后兼容
 
 - **纯新增**：新文件 + ctx 多注入一个值。不改任何现有签名，现有 handler / 测试零影响。
-- **`ok=false` 安全兜底**：未注入时 handler 把 `RetryCount` 视为 0（首次执行），语义无害。
+- **缺失信息不伪造语义**：未注入时返回零值与 `ok=false`；现有 handler 不读取新值，因此保持兼容。新 handler 必须检查 `ok`，不能把缺失信息静默解释为首次执行。
 
 ## 文档同步
 
@@ -154,13 +153,14 @@ consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) er
 
 - `ContextWithAttempt` → `AttemptFromContext` 往返：`RetryCount` / `MaxRetry` 正确取回。
 - 未注入的普通 ctx → `ok == false`。
-- `AttemptInfo` 后续加字段不破坏既有取值（验证 struct 可扩展性）。
 
 **`asynqbroker/broker_consumer_test.go` 加用例**：
 
-- handler 首次执行：`AttemptFromContext` 返回 `ok=true`、`RetryCount=0`、`MaxRetry` 与配置一致。
-- handler 返回 error 后任务重试，第二次执行：`RetryCount=1`（佐证翻译随 asynq 重试递增生效）。
-- 若现有测试 harness 不便模拟"重试到第 N 次"，**最低要求**断言"首次执行 `ok=true` 且 `RetryCount=0`"，并在 `attempt_test.go` 单测层面覆盖注入/读取的正确性。
+- 该翻译测试必须走真实 processor 路径：用现有 `newMiniredis` 启动 `Consumer.Start`，通过 `Broker.Publish` 发布带明确 `MaxRetry` 的任务，再在 handler 中读取 `AttemptFromContext`。
+- 不得沿用 `consumer.mux.ProcessTask(context.Background(), asynq.NewTask(...))` 直调方式验证正向注入；`ServeMux.ProcessTask` 只透传调用方 ctx，不会创建 asynq `taskMetadata`，此路径预期得到 `ok=false`。
+- handler 首次执行时断言 `ok=true`、`RetryCount=0`、`MaxRetry` 与任务配置一致，然后返回 error。
+- 等待 Inspector 观察到任务进入 retry 状态后，调用 `Inspector.RunTask` 将它立即提升为 pending，避免等待 asynq 默认的随机退避；第二次执行断言 `ok=true`、`RetryCount=1`、`MaxRetry` 不变，并返回 nil 结束任务。
+- 真实 server 测试同时覆盖“asynq 元数据 → taskqueue 自有 context”的桥接；`attempt_test.go` 只负责访问器自身的注入/读取与缺失行为，不能替代该集成测试。
 
 ## 依赖
 
@@ -169,7 +169,7 @@ consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) er
 
 ## 限制
 
-- 当前仅 `asynqbroker` 注入 attempt 信息；将来换新 broker 时，需由该 broker 实现自行调 `taskqueue.ContextWithAttempt` 注入（义务写入 `BROKER_SWITCHING.md`）。新 broker 未实现时，handler 拿到 `ok=false`、按首次执行兜底。
+- 当前仅 `asynqbroker` 注入 attempt 信息；将来换新 broker 时，需由该 broker 实现自行调 `taskqueue.ContextWithAttempt` 注入（义务写入 `BROKER_SWITCHING.md`）。新 broker 未实现时，handler 拿到 `ok=false`，表示信息未知，必须按业务风险显式降级。
 - `AttemptInfo` 字段集后续可能扩展（如 `Deadline` / `Queue`）；因返回 struct，加字段不破坏调用方签名。
 - 本设计只读不写——不提供"从 handler 改变剩余重试次数"的能力（那属于 asynq 的 `asynq.SkipRetry` / `asynq.ForceRetry` 等另一类 API，超出本次范围）。
 
