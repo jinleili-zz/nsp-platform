@@ -38,7 +38,7 @@ NSP Platform 的 `auth` 包提供基于 AK/SK（HMAC-SHA256）的请求签名认
 | 中间件链 | **不新增**中间件 | 在现有 `AKSKAuthMiddleware` 闭包内最前加一段短路 |
 | 短路顺序 | 开关 → Skipper → Verify | 从粗到细；**开关关闭时 Skipper 不执行**（见「中间件改造」） |
 | 可观测性 | 翻转通知观察者（不内置日志） | `SetEnabled` 真正翻转时回调 `OnChange` 观察者；auth **不依赖 logger**，审计内容由业务决定 |
-| 线程安全 | `atomic.Bool` + `sync.RWMutex` | 每请求读（atomic）、业务并发写；`RWMutex` 仅护观察者切片 |
+| 线程安全 | `atomic.Bool` + 两把锁 | 每请求读走 atomic（热路径无锁）；`RWMutex` 仅护 `onFlip` 切片（OnChange 注册），独立 `Mutex` 串行化「翻转 + 派发」保证审计顺序（见「Switch 类型」） |
 
 ## 关闭时的 context 语义（核心）
 
@@ -89,8 +89,12 @@ import (
 type Switch struct {
     disabled atomic.Bool // true = 认证关；零值 false = 认证开
 
-    mu     sync.RWMutex
+    mu     sync.RWMutex // 仅护 onFlip 切片（OnChange 注册时）
     onFlip []func(old, new bool) // 状态翻转观察者，由业务注册用于自记审计
+
+    // flipMu 串行化「改状态 + 派发回调」整个翻转过程，保证审计顺序与真实状态一致。
+    // 详见 SetEnabled 的并发说明。
+    flipMu sync.Mutex
 }
 
 // NewSwitch 创建一个认证开启的 Switch。
@@ -104,7 +108,7 @@ func NewSwitch() *Switch {
 //
 // 用于业务在翻转时自行记录审计——操作者 / 来源 / 原因等只有业务层知道，
 // auth 包不替它决定记什么，故 auth 不依赖 logger。
-// 可在任意时刻调用（内部加锁）；通常在服务启动阶段注册。
+// 可在任意时刻调用（内部加 mu 写锁护切片）；通常在服务启动阶段注册。
 func (s *Switch) OnChange(fn func(old, new bool)) {
     if fn == nil {
         return
@@ -115,21 +119,40 @@ func (s *Switch) OnChange(fn func(old, new bool)) {
 }
 
 // SetEnabled 设置开关状态：true=认证开，false=认证关。
-// 仅当状态真正翻转时（重复设同一值不触发）依次调用所有 OnChange 观察者。
-func (s *Switch) SetEnabled(on bool) {
+// 返回值表示本次调用是否真正造成状态翻转（重复设同一值返回 false 且不通知）。
+// 真正翻转时，所有 OnChange 观察者按注册顺序被依次调用。
+//
+// 并发与审计顺序：flipMu 把「Swap 改状态 + 派发回调」整体串行化。
+// 即便两个 goroutine 并发翻转，或调用方在管理 API 与 config 回调两侧同时拨开关，
+// 每次翻转的回调块也不会交错——观察者看到的 (old,new) 序列与真实状态翻转顺序严格一致，
+// 审计记录因此可靠。
+//
+// 禁止重入：OnChange 回调内不得再次调用本 Switch 的 SetEnabled（flipMu 不可重入，会自死锁）。
+// 若需在翻转后联动其他状态，应在调用方（管理 API / config 回调）完成，而非在全局观察者
+// 回调里反向改开关——后者会让"谁触发"的因果链难以审计。
+//
+// SetEnabled 本就是极低频运维操作，串行化无热路径代价（每请求 IsEnabled 仍走 atomic）。
+func (s *Switch) SetEnabled(on bool) bool {
+    s.flipMu.Lock()
+    defer s.flipMu.Unlock()
+
     nowDisabled := !on
     prevDisabled := s.disabled.Swap(nowDisabled)
     if prevDisabled == nowDisabled {
-        return // 状态未变，不通知
+        return false // 状态未变，不通知
     }
     old := !prevDisabled
-    // 快照观察者后释放读锁，避免回调内再次操作 Switch 时死锁
+
+    // 快照观察者：mu 只护切片，与 flipMu 不构成锁环。
     s.mu.RLock()
     cbs := append([]func(bool, bool){}, s.onFlip...)
     s.mu.RUnlock()
+
+    // 持 flipMu 期间串行派发——本轮回调不会被并发翻转的下一轮打断。
     for _, cb := range cbs {
         cb(old, on)
     }
+    return true
 }
 
 // IsEnabled 返回当前是否开启认证。
@@ -140,9 +163,10 @@ func (s *Switch) IsEnabled() bool { return !s.disabled.Load() }
 
 - 内部字段刻意用 `disabled`（而非 `enabled`），使 `atomic.Bool` 的**零值 `false` 即"认证开"**。这样即便业务误用 `&Switch{}` 或 `var sw Switch`，auth 仍是开的——避免"忘记 `NewSwitch()` 就静默关闭认证"的安全坑。
 - `atomic.Bool`（Go 1.19+，本项目 go 1.25.6）保证每请求读与业务并发写安全。
-- `IsEnabled` 走 atomic 读，**热路径无锁**；`sync.RWMutex` 仅护 `onFlip` 切片（仅在 `OnChange` 注册与 `SetEnabled` 翻转时触及，极低频）。
-- 用 `Swap` 取得上一次值，仅在状态真正翻转时通知观察者——避免业务回调每次触发都刷屏。
-- **审计由业务负责**：`OnChange` 观察者由业务注册，翻转时拿到 `(old, new)` 自行记录。操作者 / 来源 / 原因等只有业务层知道，auth 包不假定——故 **auth 不依赖 logger**（原稿曾内置 `logger.Warn` / `logger.Info`，评审后移除）。
+- `IsEnabled` 走 atomic 读，**热路径无锁**；`sync.RWMutex` 仅护 `onFlip` 切片（仅在 `OnChange` 注册与 `SetEnabled` 快照时触及，极低频）。
+- 用 `Swap` 取得上一次值，仅在状态真正翻转时通知观察者并返回 `true`（重复设同一值返回 `false`、不通知）——既避免业务回调每次触发都刷屏，也让调用方能可靠判断"是不是我触发了这次翻转"，供其自行审计。
+- **审计顺序保证**：`flipMu`（独立 `Mutex`）把「Swap 改状态 + 派发回调」整体串行化。即便两个 goroutine 并发翻转、或调用方在管理 API 与 config 回调两侧同时拨开关，每次翻转的回调块也不会交错，观察者看到的 `(old,new)` 序列与真实状态翻转顺序严格一致。代价仅是 `SetEnabled` 串行——它本就是极低频运维操作，热路径（每请求 `IsEnabled`）仍走 atomic。**对应的取舍**：为此**禁止回调内重入**调用 `SetEnabled`（`flipMu` 不可重入会自死锁）；联动其他状态应在调用方完成，而非在观察者回调里反向改开关。
+- **审计由业务负责**：`OnChange` 观察者由业务注册，翻转时拿到 `(old, new)` 自行记录。操作者 / 来源 / 原因等只有业务层知道，auth 包不假定——故 **auth 不依赖 logger**（原稿曾内置 `logger.Warn` / `logger.Info`，评审后移除）。auth 也**不接收/透传业务 context / trace**：调用方最清楚"我是谁、为什么拨"，配合 `SetEnabled` 的返回值自行记录即可，无需把业务概念反向渗进 auth 包。
 - 双重兜底：`AuthSwitch` 为 nil 时中间件不短路（认证开）；传了零值 `&Switch{}` 也认证开。只有业务**显式**调 `SetEnabled(false)` 才会关。
 
 ## 中间件改造与短路顺序
@@ -208,23 +232,34 @@ r.Use(auth.AKSKAuthMiddleware(verifier, &auth.MiddlewareOption{
 }))
 ```
 
-真实业务接 config 时，在 `loader.OnChange` 回调里拨（参照 `examples/config-example` 范式），auth 包不感知 config 来源：
+真实业务接 config 时，在 `loader.OnChange` 回调里拨，auth 包不感知 config 来源。**关键陷阱**：`config.Loader.OnChange` 仅在配置文件**变更**时触发，**不会回放首次 `Load` 的结果**（见 `config/viper.go`：`Load` 不触达回调、`OnChange` 仅 append 进切片、`executeCallbacks` 只由 fsnotify 文件事件驱动）。因此注册回调**之前**，必须先用首次加载的配置显式拨一次开关——否则进程以 `Auth.Disabled=true` 启动、或在紧急关闭 auth 期间重启时，`authSwitch` 会停留在默认「开」，造成**配置说关、实际开**的状态不一致（这正咬在本设计"紧急关闭"的核心场景上，属安全隐患，不可漏）：
 
 ```go
+// 1) 首次加载的配置必须显式应用一次（OnChange 不会回放首次 Load）
+var cfg AppConfig
+if err := loader.Load(&cfg); err != nil {
+    return err
+}
+authSwitch.SetEnabled(!cfg.Auth.Disabled) // 应用初始状态
+
+// 2) 后续文件变更经 OnChange 热更新
 loader.OnChange(func(apply func(any) error) {
     var newCfg AppConfig
     if err := apply(&newCfg); err != nil {
         return
     }
-    authSwitch.SetEnabled(!newCfg.Auth.Disabled) // 业务自定义配置项
+    // 返回值 = true 表示本次真正翻转；调用方可据此自行审计"是我触发的"
+    authSwitch.SetEnabled(!newCfg.Auth.Disabled)
 })
 ```
+
+> 不照搬 `examples/config-example`「先 Load 打印、再 OnChange」的顺序：该示例只为演示热更新，不承担"初始状态必须落到开关上"的约束。
 
 若需用 flag/env 触发，务必用**独立、命名明确**的开关（如 `--disable-auth`）并加醒目警告：仅用于紧急故障恢复，**不得在常规环境常开**；不要和 `--dev` 等业务开发 flag 绑定，以免误关生产 auth。
 
 ## 错误处理
 
-- `Switch` 无 error 返回路径：`SetEnabled` / `IsEnabled` / `OnChange` 不会失败。
+- `Switch` 无 error 返回路径：`SetEnabled`（返回 bool 表示是否翻转，非错误）/ `IsEnabled` / `OnChange` 不会失败。
 - 中间件：开关关闭分支仅 `c.Next()`，无 error。
 - 默认兜底：`AuthSwitch` 为 nil 或 `NewSwitch()` 默认值均为"认证开"，接线遗漏不会意外关闭 auth。
 
@@ -234,9 +269,9 @@ loader.OnChange(func(apply func(any) error) {
 
 - `NewSwitch()` 默认 `IsEnabled() == true`；零值 `&Switch{}` 也 `== true`。
 - `SetEnabled(false)` → `IsEnabled() == false`；再 `SetEnabled(true)` → `true`。
-- 重复设同一值**不触发** `OnChange`（注册一个会翻转标志位的回调来验证）。
+- 重复设同一值**不触发** `OnChange` 且 `SetEnabled` 返回 `false`；真正翻转时返回 `true`（用会翻转标志位的回调 + 检查返回值来验证）。
 - `OnChange`：注册回调后，`SetEnabled` 真正翻转时回调以正确的 `(old, new)` 被调用；注册多个时按注册顺序调用；`nil` 回调被忽略。
-- `-race`：并发 `SetEnabled` + `IsEnabled` + `OnChange` 安全。
+- `-race`：并发 `SetEnabled` + `IsEnabled` + `OnChange` 安全；并发翻转时回调不交错（`flipMu` 串行化）。
 
 **`auth_test.go` 新增中间件用例**（`httptest`）：
 
@@ -244,7 +279,7 @@ loader.OnChange(func(apply func(any) error) {
 - 开关**关**：无 auth 头的请求也返回 200（不 400 / 401）；下游 handler 中 `CredentialFromGin(c)` 为 `(nil, false)`。
 - 开关**关**：无 auth 头（或签名非法）的请求也返回 200——若 `Verify` 被调用则这类请求**必被拒**（对照"开关开时同类请求 400"），返回 200 即证明短路生效、`Verify` 未执行。
 - 开关从**关 → 开**后：无 auth 头的请求重新被拒（400）。
-- **优先级**：开关关时，无论 Skipper 如何配置都放行（覆盖性）。
+- **优先级 + 副作用契约**：开关关时，用一个会自增计数器（或一调用即 `t.Fatal`）的 Skipper，断言它在认证关闭的请求路径上**被调用次数为 0**。仅断言"请求被放行"不足以区分"短路放行"与"先跑 Skipper 再放行"两种实现——而设计明确承诺关闭时不执行 Skipper（其副作用会消失，见「中间件改造」），该契约必须被直接验证，而非靠最终状态码间接推断。
 
 不依赖 PostgreSQL / Redis；纯内存，`go test ./auth -race` 即可。
 
@@ -282,4 +317,4 @@ loader.OnChange(func(apply func(any) error) {
 ---
 
 *设计日期：2026-07-10*
-*状态：待实现（v2：纳入评审反馈——移除 logger 依赖改用 OnChange、补安全影响与文档同步清单、修正 Skipper/全局措辞）*
+*状态：待实现（v3：纳入二轮评审反馈——`SetEnabled` 用 `flipMu` 串行化翻转通知并禁止重入、`SetEnabled` 返回是否翻转供调用方审计、接入示例补"注册 OnChange 前先应用首次 Load 配置"、测试改用计数 Skipper 直接断言关闭时不调 Skipper。v2：移除 logger 依赖改用 OnChange、补安全影响与文档同步清单、修正 Skipper/全局措辞）*
