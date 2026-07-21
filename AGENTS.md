@@ -255,6 +255,7 @@ examples/
 - 当事务已进入 `running` 后，同步步骤出站请求和异步步骤等待都会感知事务级超时；一旦到达事务 deadline，coordinator 会优先在当前执行路径内切换到补偿流程
 - `SubmitAndWait` 通过轮询 `Query` 等待终态：成功时返回 `nil` error，事务终态失败时返回可被 `errors.Is(err, saga.ErrTransactionFailed)` 识别的错误，等待期间若 `Query` 返回 `ErrTransactionNotFound` 则转换为可被 `errors.Is(err, saga.ErrTransactionDisappeared)` 识别的错误
 - `ErrTransactionFailed`、`ErrTransactionNotFound`、`ErrTransactionDisappeared` 这些哨兵错误都可能被包装；调用方应使用 `errors.Is` 判断，不要用 `==`
+- 事务终态 `LastError` 语义：补偿全部成功时保留触发补偿的根因（步骤失败时为 `step[<i>] <name> failed: <原因>`；超时触发时为超时原因）；存在补偿失败时为 `compensation partially failed: step[<i>] <name>: <第一个补偿失败错误>`（保留固定前缀供监控 grep）；步骤级 `LastError` 语义不变
 - `SubmitAndWait` 若因上下文取消、查询基础设施错误或 `ErrTransactionDisappeared` 返回错误，`status` 仅表示最后一次已知状态，可能为 `nil`
 - `SubmitAndWait` 可被多个 goroutine 并发安全调用；它依赖同一存储上至少一个运行中的 engine 实例推进事务，不要求必须由当前实例执行
 - `SagaBuilder` 除 `AddStep` 外，还支持 `WithTimeout` 和 `WithPayload`
