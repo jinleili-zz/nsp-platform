@@ -348,6 +348,9 @@ func TestCompensateStepFailsWhenResponseCodeNonZero(t *testing.T) {
 	if !strings.Contains(err.Error(), ErrCompensationFailed.Error()) {
 		t.Fatalf("expected ErrCompensationFailed in error, got %v", err)
 	}
+	if got := strings.Count(err.Error(), `response code="123"`); got != 1 {
+		t.Fatalf("expected cause to appear exactly once, got %d in %v", got, err)
+	}
 }
 
 func TestPollRejectsEnvelopeFailureBeforePollStatusMatch(t *testing.T) {
