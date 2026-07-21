@@ -411,7 +411,7 @@ func runSubmitAndWaitExample(ctx context.Context, engine *saga.Engine, baseURL s
 
 // 场景 1：正向失败，反向补偿成功
 // 预期：事务 failed；正向失败步骤（支付扣款）failed 且 LastError 为真实失败原因；
-// 被补偿步骤（预占库存）compensated；事务级 LastError 当前实现为 "compensation completed"。
+// 被补偿步骤（预占库存）compensated；事务级 LastError 保留正向失败根因（step[1] ... code="4001"）。
 func runForwardFailCompensateOKExample(ctx context.Context, engine *saga.Engine, baseURL string, svc *demoService, errCap *errLogCapture) error {
 	fmt.Println("\n--- Failure 场景 1: 正向失败 + 补偿成功 ---")
 	fmt.Println("打开支付失败开关 -> step[1] /payments/charge 返回业务失败(code=4001) -> step[0] 补偿 /inventory/release 成功")
@@ -429,7 +429,7 @@ func runForwardFailCompensateOKExample(ctx context.Context, engine *saga.Engine,
 // 场景 2：正向失败，反向补偿也失败
 // 预期：事务 failed；正向失败步骤 failed 且 LastError 为正向失败原因；
 // 补偿失败步骤 failed 且 LastError 以 "compensation failed after" 开头；
-// 事务级 LastError 当前实现为 "compensation partially failed, manual intervention required"。
+// 事务级 LastError 以 "compensation partially failed" 前缀记录第一个补偿失败。
 func runForwardFailCompensateFailExample(ctx context.Context, engine *saga.Engine, baseURL string, svc *demoService, errCap *errLogCapture) error {
 	fmt.Println("\n--- Failure 场景 2: 正向失败 + 补偿也失败 ---")
 	fmt.Println("打开支付失败开关 + 库存释放失败开关 -> step[1] 正向失败 -> step[0] 补偿 /inventory/release 也失败(code=5001)")
