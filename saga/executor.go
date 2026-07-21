@@ -105,13 +105,14 @@ func (e *Executor) incrementStepRetry(ctx context.Context, stepID string) error 
 // ExecuteStep executes a synchronous step's forward action.
 // Returns nil on success, ErrStepRetryable if retry is possible, ErrStepFatal if no more retries.
 func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step, allSteps []*Step) error {
+	// A new attempt begins: drop any stale LastError persisted by an earlier
+	// retry, so failure paths that do not assign it report the current error.
+	step.LastError = ""
+
 	// Update step status to running
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
 		return fmt.Errorf("failed to update step status to running: %w", err)
 	}
-	// A new attempt begins: drop any stale LastError persisted by an earlier
-	// retry, so failure paths that do not assign it report the current error.
-	step.LastError = ""
 
 	// Build template data for rendering
 	templateData := BuildTemplateData(tx, allSteps, step)
@@ -195,13 +196,14 @@ func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step,
 // ExecuteAsyncStep executes an asynchronous step's forward action and sets up polling.
 // Returns nil on successful submission (step enters polling state).
 func (e *Executor) ExecuteAsyncStep(ctx context.Context, tx *Transaction, step *Step, allSteps []*Step) error {
+	// A new attempt begins: drop any stale LastError persisted by an earlier
+	// retry, so failure paths that do not assign it report the current error.
+	step.LastError = ""
+
 	// Update step status to running
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
 		return fmt.Errorf("failed to update step status to running: %w", err)
 	}
-	// A new attempt begins: drop any stale LastError persisted by an earlier
-	// retry, so failure paths that do not assign it report the current error.
-	step.LastError = ""
 
 	// Build template data for rendering
 	templateData := BuildTemplateData(tx, allSteps, step)
