@@ -402,8 +402,10 @@ func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, step
 		case StepStatusSucceeded:
 			// Continue to next
 		case StepStatusFailed:
-			// Trigger compensation and continue loop to handle compensating status
-			c.triggerCompensation(ctx, tx, "step failed: "+step.Name)
+			// Trigger compensation and continue loop to handle compensating status.
+			// Reason carries step identity + cause so it can survive as the
+			// transaction's final LastError (see executeCompensation).
+			c.triggerCompensation(ctx, tx, fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError))
 			return true // Continue loop to process compensation
 		default:
 			allSucceeded = false
@@ -513,8 +515,13 @@ func (c *Coordinator) executeSyncStep(ctx context.Context, tx *Transaction, step
 		return true
 	}
 
-	// Step failed, trigger compensation
-	c.triggerCompensation(ctx, tx, err.Error())
+	// Step failed, trigger compensation. Reason carries step identity + cause so
+	// it can survive as the transaction's final LastError (see executeCompensation).
+	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError)
+	if step.LastError == "" {
+		reason = err.Error()
+	}
+	c.triggerCompensation(ctx, tx, reason)
 	return true
 }
 
@@ -600,8 +607,8 @@ func (c *Coordinator) waitForAsyncStep(ctx context.Context, tx *Transaction, ste
 		}
 		return true
 	case StepStatusFailed:
-		reason := latestStep.LastError
-		if reason == "" {
+		reason := fmt.Sprintf("step[%d] %s failed: %s", latestStep.Index, latestStep.Name, latestStep.LastError)
+		if latestStep.LastError == "" {
 			reason = "async step failed"
 		}
 		c.triggerCompensation(ctx, tx, reason)
@@ -680,6 +687,13 @@ func (c *Coordinator) triggerCompensation(ctx context.Context, tx *Transaction, 
 
 // executeCompensation executes compensation for all compensatable steps in reverse order.
 func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, steps []*Step) {
+	// Capture the trigger reason persisted by triggerCompensation: it is the root
+	// cause and must remain the final LastError when all compensations succeed.
+	reason := tx.LastError
+	if latest, err := c.store.GetTransaction(ctx, tx.ID); err == nil && latest != nil {
+		reason = latest.LastError
+	}
+
 	// Find all steps that need compensation. Async steps that already reached the
 	// polling phase have submitted their forward action and must also be rolled
 	// back on timeout-triggered compensation.
@@ -693,6 +707,7 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 
 	// Execute compensation for each step
 	allCompensated := true
+	var firstCompErr error
 	for _, step := range toCompensate {
 		select {
 		case <-ctx.Done():
@@ -710,6 +725,9 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 				}, tx), step)...,
 			)
 			allCompensated = false
+			if firstCompErr == nil {
+				firstCompErr = fmt.Errorf("step[%d] %s: %w", step.Index, step.Name, err)
+			}
 			// Continue to try other compensations
 		}
 	}
@@ -727,9 +745,11 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 		}
 	}
 
-	// Update transaction status
+	// Update transaction status. Keep the root cause when compensation fully
+	// succeeded; otherwise record the first compensation failure with a
+	// machine-greppable prefix for alerting.
 	if allCompensated {
-		if err := c.store.UpdateTransactionStatus(ctx, tx.ID, TxStatusFailed, "compensation completed"); err != nil {
+		if err := c.store.UpdateTransactionStatus(ctx, tx.ID, TxStatusFailed, reason); err != nil {
 			c.log.ErrorContext(ctx, "failed to mark transaction as failed after compensation",
 				appendTransactionLogFields([]any{
 					logger.FieldError, err,
@@ -737,8 +757,8 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 			)
 		}
 	} else {
-		// Some compensations failed, needs manual intervention
-		if err := c.store.UpdateTransactionStatus(ctx, tx.ID, TxStatusFailed, "compensation partially failed, manual intervention required"); err != nil {
+		lastError := fmt.Sprintf("compensation partially failed: %v", firstCompErr)
+		if err := c.store.UpdateTransactionStatus(ctx, tx.ID, TxStatusFailed, lastError); err != nil {
 			c.log.ErrorContext(ctx, "failed to persist partially failed compensation state",
 				appendTransactionLogFields([]any{
 					logger.FieldError, err,

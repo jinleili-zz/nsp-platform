@@ -1050,3 +1050,152 @@ func TestIntegration_ConcurrentMultiInstance(t *testing.T) {
 	}
 	t.Logf("TC-13 PASS: %d/20 transactions succeeded across 3 instances", succeeded)
 }
+
+// ---------------------------------------------------------------------------
+// TC-14  Forward fail + compensation OK → LastError keeps root cause
+// ---------------------------------------------------------------------------
+
+func TestIntegration_ForwardFailCompensateOKLastError(t *testing.T) {
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		case strings.Contains(r.URL.Path, "/orders") && r.Method == "POST":
+			// 业务失败封套：HTTP 200 但 code != "0"
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"4001","message":"insufficient balance"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc14-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc14-forward-fail-comp-ok").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "创建订单", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/orders",
+			ActionPayload:    map[string]any{"user_id": "U-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/orders/cancel",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-14 FAIL: %v", err)
+	}
+
+	// 新语义：补偿成功时，LastError 保留正向失败根因（步骤定位+错误）
+	if !strings.Contains(st.LastError, "创建订单") || !strings.Contains(st.LastError, "4001") {
+		t.Fatalf("TC-14 FAIL: LastError should contain failed step name and cause, got %q", st.LastError)
+	}
+	if strings.Contains(st.LastError, "compensation completed") {
+		t.Fatalf("TC-14 FAIL: LastError should not be overwritten by compensation note, got %q", st.LastError)
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-14 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "compensated" {
+		t.Fatalf("TC-14 FAIL: step[0] expected compensated, got %s", st.Steps[0].Status)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "4001") {
+		t.Fatalf("TC-14 FAIL: step[1] expected failed with cause, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-14 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
+
+// ---------------------------------------------------------------------------
+// TC-15  Forward fail + compensation also fails → LastError records compensation failure
+// ---------------------------------------------------------------------------
+
+func TestIntegration_ForwardFailCompensateFailLastError(t *testing.T) {
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			// 补偿动作也返回业务失败
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"5001","message":"release failed"}`))
+		case strings.Contains(r.URL.Path, "/orders") && r.Method == "POST":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"4001","message":"insufficient balance"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc15-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc15-forward-fail-comp-fail").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "创建订单", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/orders",
+			ActionPayload:    map[string]any{"user_id": "U-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/orders/cancel",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-15 FAIL: %v", err)
+	}
+
+	// 新语义：补偿失败时，LastError 带固定前缀并记录补偿失败信息
+	if !strings.HasPrefix(st.LastError, "compensation partially failed") {
+		t.Fatalf("TC-15 FAIL: LastError should keep machine-greppable prefix, got %q", st.LastError)
+	}
+	if !strings.Contains(st.LastError, "扣减库存") || !strings.Contains(st.LastError, "5001") {
+		t.Fatalf("TC-15 FAIL: LastError should contain compensated step name and cause, got %q", st.LastError)
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-15 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "failed" || !strings.HasPrefix(st.Steps[0].LastError, "compensation failed after") {
+		t.Fatalf("TC-15 FAIL: step[0] expected compensation failure, got %s / %q", st.Steps[0].Status, st.Steps[0].LastError)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "4001") {
+		t.Fatalf("TC-15 FAIL: step[1] expected forward failure, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-15 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
