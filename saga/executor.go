@@ -109,6 +109,9 @@ func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step,
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
 		return fmt.Errorf("failed to update step status to running: %w", err)
 	}
+	// A new attempt begins: drop any stale LastError persisted by an earlier
+	// retry, so failure paths that do not assign it report the current error.
+	step.LastError = ""
 
 	// Build template data for rendering
 	templateData := BuildTemplateData(tx, allSteps, step)
@@ -196,6 +199,9 @@ func (e *Executor) ExecuteAsyncStep(ctx context.Context, tx *Transaction, step *
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
 		return fmt.Errorf("failed to update step status to running: %w", err)
 	}
+	// A new attempt begins: drop any stale LastError persisted by an earlier
+	// retry, so failure paths that do not assign it report the current error.
+	step.LastError = ""
 
 	// Build template data for rendering
 	templateData := BuildTemplateData(tx, allSteps, step)
