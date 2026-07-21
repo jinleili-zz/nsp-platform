@@ -451,7 +451,7 @@ git commit -m "fix(saga): keep root cause in tx LastError after compensation"
 
 - [ ] **Step 3: 实跑 demo 验证两种场景输出**
 
-Run: `SAGA_EXAMPLE_DSN="postgres://postgres:postgres@127.0.0.1:5432/testdb?sslmode=disable" go run ./examples/saga-demo 2>&1 | sed -n '/Failure 场景 1/,$p'`
+Run: `SAGA_EXAMPLE_DSN="$SAGA_EXAMPLE_DSN" go run ./examples/saga-demo 2>&1 | sed -n '/Failure 场景 1/,$p'`
 
 Expected:
 - 场景 1：`status.LastError = "step[1] 支付扣款 failed: HTTP 200: response code=\"4001\": ..."`

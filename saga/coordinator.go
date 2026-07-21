@@ -518,10 +518,11 @@ func (c *Coordinator) executeSyncStep(ctx context.Context, tx *Transaction, step
 
 	// Step failed, trigger compensation. Reason carries step identity + cause so
 	// it can survive as the transaction's final LastError (see executeCompensation).
-	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError)
-	if step.LastError == "" {
-		reason = err.Error()
+	cause := step.LastError
+	if cause == "" {
+		cause = err.Error()
 	}
+	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, cause)
 	c.triggerCompensation(ctx, tx, reason)
 	return true
 }
@@ -559,10 +560,11 @@ func (c *Coordinator) executeAsyncStep(ctx context.Context, tx *Transaction, ste
 
 	// Step failed, trigger compensation. Reason carries step identity + cause so
 	// it can survive as the transaction's final LastError (see executeCompensation).
-	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError)
-	if step.LastError == "" {
-		reason = err.Error()
+	cause := step.LastError
+	if cause == "" {
+		cause = err.Error()
 	}
+	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, cause)
 	c.triggerCompensation(ctx, tx, reason)
 	return true
 }
@@ -717,9 +719,23 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 		}
 	}
 
-	// Execute compensation for each step
+	// Reconstruct compensation failures persisted before a crash first: a step whose
+	// compensation failed is stored as failed with the compensation prefix and is
+	// therefore excluded from toCompensate when compensation is re-driven by a
+	// recovering instance. Scan in reverse execution order so the chronologically
+	// first compensation failure wins, and seed firstCompErr before the loop so a
+	// failure in this run cannot hide an earlier persisted one.
 	allCompensated := true
 	var firstCompErr error
+	for i := len(steps) - 1; i >= 0; i-- {
+		st := steps[i]
+		if st.Status == StepStatusFailed && strings.HasPrefix(st.LastError, compensationFailurePrefix) {
+			firstCompErr = fmt.Errorf("step[%d] %s: %s", st.Index, st.Name, st.LastError)
+			break
+		}
+	}
+
+	// Execute compensation for each step
 	for _, step := range toCompensate {
 		select {
 		case <-ctx.Done():
@@ -757,19 +773,6 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 		}
 	}
 
-	// Reconstruct compensation failures persisted before a crash: a step whose
-	// compensation failed is stored as failed with the compensation prefix and
-	// is therefore excluded from toCompensate when compensation is re-driven
-	// by a recovering instance.
-	if firstCompErr == nil {
-		for i := range steps {
-			st := steps[i]
-			if st.Status == StepStatusFailed && strings.HasPrefix(st.LastError, compensationFailurePrefix) {
-				firstCompErr = fmt.Errorf("step[%d] %s: %s", st.Index, st.Name, st.LastError)
-				break
-			}
-		}
-	}
 	allCompensated = allCompensated && firstCompErr == nil
 
 	// Update transaction status. Keep the root cause when compensation fully

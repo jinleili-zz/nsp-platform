@@ -305,7 +305,7 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	// Render compensate URL
 	renderedURL, err := RenderURL(step.CompensateURL, templateData)
 	if err != nil {
-		errMsg := fmt.Sprintf("failed to render compensate URL: %v", err)
+		errMsg := fmt.Sprintf("%s 0 retries: failed to render compensate URL: %v", compensationFailurePrefix, err)
 		e.store.UpdateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
 		return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 	}
@@ -315,7 +315,7 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	if step.CompensatePayload != nil {
 		bodyBytes, err = RenderPayloadJSON(step.CompensatePayload, templateData)
 		if err != nil {
-			errMsg := fmt.Sprintf("failed to render compensate payload: %v", err)
+			errMsg := fmt.Sprintf("%s 0 retries: failed to render compensate payload: %v", compensationFailurePrefix, err)
 			e.store.UpdateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
 			return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 		}
