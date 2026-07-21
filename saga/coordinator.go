@@ -556,8 +556,13 @@ func (c *Coordinator) executeAsyncStep(ctx context.Context, tx *Transaction, ste
 		return true
 	}
 
-	// Step failed, trigger compensation
-	c.triggerCompensation(ctx, tx, err.Error())
+	// Step failed, trigger compensation. Reason carries step identity + cause so
+	// it can survive as the transaction's final LastError (see executeCompensation).
+	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError)
+	if step.LastError == "" {
+		reason = err.Error()
+	}
+	c.triggerCompensation(ctx, tx, reason)
 	return true
 }
 
