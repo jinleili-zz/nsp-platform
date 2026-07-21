@@ -1284,3 +1284,97 @@ func TestIntegration_AsyncSubmitFailLastError(t *testing.T) {
 	}
 	t.Logf("TC-16 PASS: txID=%s LastError=%q", txID, st.LastError)
 }
+
+// ---------------------------------------------------------------------------
+// TC-17  Async step poll failure (notify branch) → LastError keeps step identity + poll cause
+// ---------------------------------------------------------------------------
+
+func TestIntegration_AsyncPollFailKeepsCause(t *testing.T) {
+	compensateCalled := int32(0)
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			atomic.AddInt32(&compensateCalled, 1)
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		case strings.Contains(r.URL.Path, "/config/apply"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"task_id": "TASK-900"})
+		case strings.Contains(r.URL.Path, "/config/status"):
+			// poll 返回匹配 PollFailureValue 的失败状态
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"status": "failed"})
+		case strings.Contains(r.URL.Path, "/config/rollback"):
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc17-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc17-async-poll-fail-cause").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "设备配置下发", Type: StepTypeAsync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/config/apply",
+			ActionPayload:    map[string]any{"device_id": "DEV-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/config/rollback",
+			PollURL:          svc.URL + "/config/status?task_id={action_response.task_id}",
+			PollMethod:       "GET",
+			PollIntervalSec:  1,
+			PollMaxTimes:     10,
+			PollSuccessPath:  "$.status",
+			PollSuccessValue: "success",
+			PollFailurePath:  "$.status",
+			PollFailureValue: "failed",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-17 FAIL: %v", err)
+	}
+
+	// poll notify 分支也必须保留步骤身份与 poller 持久化的真实失败原因
+	if !strings.Contains(st.LastError, "step[1] 设备配置下发 failed:") {
+		t.Fatalf("TC-17 FAIL: LastError should contain step identity, got %q", st.LastError)
+	}
+	if st.LastError == "async step failed or timed out" || strings.Contains(st.LastError, "async step failed or timed out") {
+		t.Fatalf("TC-17 FAIL: LastError should not be the generic notify-branch reason, got %q", st.LastError)
+	}
+	// poller 在 notify 前持久化到步骤行的文案（见 poller.go handlePollFailure）
+	if !strings.Contains(st.LastError, "poll returned failure value") {
+		t.Fatalf("TC-17 FAIL: LastError should contain the persisted poll cause, got %q", st.LastError)
+	}
+	if atomic.LoadInt32(&compensateCalled) < 1 {
+		t.Fatalf("TC-17 FAIL: preceding sync step compensation not called")
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-17 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "compensated" {
+		t.Fatalf("TC-17 FAIL: step[0] expected compensated, got %s", st.Steps[0].Status)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "poll returned failure value") {
+		t.Fatalf("TC-17 FAIL: step[1] expected failed with poll cause, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-17 PASS: txID=%s LastError=%q", txID, st.LastError)
+}

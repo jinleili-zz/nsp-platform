@@ -653,8 +653,14 @@ func (c *Coordinator) waitForAsyncStep(ctx context.Context, tx *Transaction, ste
 			return true
 
 		case PollResultFailure, PollResultTimeout:
-			// Step failed, trigger compensation
-			c.triggerCompensation(ctx, tx, "async step failed or timed out")
+			// Step failed, trigger compensation. The poller persists the real
+			// cause to the step row before notifying, so reload it to keep the
+			// step identity and cause in the trigger reason.
+			reason := "async step failed or timed out"
+			if failedStep, err := c.store.GetStep(ctx, step.ID); err == nil && failedStep != nil && failedStep.LastError != "" {
+				reason = fmt.Sprintf("step[%d] %s failed: %s", failedStep.Index, failedStep.Name, failedStep.LastError)
+			}
+			c.triggerCompensation(ctx, tx, reason)
 			return true // Continue loop to process compensation
 
 		case PollResultError:
