@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -755,6 +756,21 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 			}
 		}
 	}
+
+	// Reconstruct compensation failures persisted before a crash: a step whose
+	// compensation failed is stored as failed with the compensation prefix and
+	// is therefore excluded from toCompensate when compensation is re-driven
+	// by a recovering instance.
+	if firstCompErr == nil {
+		for i := range steps {
+			st := steps[i]
+			if st.Status == StepStatusFailed && strings.HasPrefix(st.LastError, compensationFailurePrefix) {
+				firstCompErr = fmt.Errorf("step[%d] %s: %s", st.Index, st.Name, st.LastError)
+				break
+			}
+		}
+	}
+	allCompensated = allCompensated && firstCompErr == nil
 
 	// Update transaction status. Keep the root cause when compensation fully
 	// succeeded; otherwise record the first compensation failure with a

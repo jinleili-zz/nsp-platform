@@ -1378,3 +1378,73 @@ func TestIntegration_AsyncPollFailKeepsCause(t *testing.T) {
 	}
 	t.Logf("TC-17 PASS: txID=%s LastError=%q", txID, st.LastError)
 }
+
+// ---------------------------------------------------------------------------
+// TC-18  Recovery of a compensating tx whose compensation failed pre-crash
+//         → terminal LastError keeps "compensation partially failed" prefix
+// ---------------------------------------------------------------------------
+
+func TestIntegration_RecoveryPreservesCompensationFailure(t *testing.T) {
+	engine := newTestEngine(t, "tc18-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+
+	// 直接插入"实例 A 补偿失败后、写事务终态前崩溃"的现场：
+	//   - 事务停留在 compensating，last_error 仍是正向根因，锁已过期（实例 A 崩溃）
+	//   - step[0] 补偿失败：status=failed 且 last_error 带 executor 的补偿失败前缀
+	//   - step[1] 正向失败元凶：status=failed，无补偿前缀
+	// timeout_at 置为未来，避免 timeoutScanner 插手；恢复扫描凭过期锁认领该事务。
+	const (
+		txID    = "tc18-tx-0001"
+		step0ID = "tc18-step-0001"
+		step1ID = "tc18-step-0002"
+	)
+	rootCause := `step[1] 创建订单 failed: HTTP 200: response code="4001": {"code":"4001","message":"insufficient balance"}`
+	compFailure := `compensation failed after 1 retries: HTTP 200: response code="5001": {"code":"5001","message":"release failed"}`
+
+	_, err := engine.DB().Exec(`
+		INSERT INTO saga_transactions (id, status, payload, current_step, created_at, updated_at, timeout_at, retry_count, last_error, locked_by, locked_until)
+		VALUES ($1, 'compensating', '{}', 1, NOW(), NOW(), NOW() + interval '1 hour', 0, $2, 'tc18-crashed-inst', NOW() - interval '1 minute')`,
+		txID, rootCause)
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: insert transaction: %v", err)
+	}
+
+	_, err = engine.DB().Exec(`
+		INSERT INTO saga_steps (id, transaction_id, step_index, name, step_type, status,
+			action_method, action_url, compensate_method, compensate_url, max_retry, last_error)
+		VALUES ($1, $2, 0, '扣减库存', 'sync', 'failed',
+			'POST', 'http://example.com/stock/deduct', 'POST', 'http://example.com/stock/rollback', 1, $3)`,
+		step0ID, txID, compFailure)
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: insert step[0]: %v", err)
+	}
+
+	_, err = engine.DB().Exec(`
+		INSERT INTO saga_steps (id, transaction_id, step_index, name, step_type, status,
+			action_method, action_url, compensate_method, compensate_url, max_retry, last_error)
+		VALUES ($1, $2, 1, '创建订单', 'sync', 'failed',
+			'POST', 'http://example.com/orders', 'POST', 'http://example.com/orders/cancel', 1, $3)`,
+		step1ID, txID, `HTTP 200: response code="4001": {"code":"4001","message":"insufficient balance"}`)
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: insert step[1]: %v", err)
+	}
+
+	// 启动 engine：启动时的恢复扫描会认领过期锁的 compensating 事务并重走补偿收尾
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: %v", err)
+	}
+
+	// 恢复重驱动时必须从步骤行重建补偿失败，而不是只写正向根因
+	if !strings.HasPrefix(st.LastError, "compensation partially failed") {
+		t.Fatalf("TC-18 FAIL: LastError should keep machine-greppable prefix, got %q", st.LastError)
+	}
+	if !strings.Contains(st.LastError, "扣减库存") || !strings.Contains(st.LastError, "5001") {
+		t.Fatalf("TC-18 FAIL: LastError should contain compensated step name and cause, got %q", st.LastError)
+	}
+	t.Logf("TC-18 PASS: txID=%s LastError=%q", txID, st.LastError)
+}

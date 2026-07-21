@@ -30,6 +30,11 @@ var (
 	ErrSigningFailed = errors.New("request signing failed")
 )
 
+// compensationFailurePrefix is the prefix persisted to a step's LastError when
+// its compensation fails after all retries. The coordinator uses it to
+// recognize compensation-failed steps persisted before a crash.
+const compensationFailurePrefix = "compensation failed after"
+
 // ExecutorConfig holds configuration for the Executor.
 type ExecutorConfig struct {
 	// HTTPTimeout is the timeout for a single HTTP request (default: 30s).
@@ -382,10 +387,10 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	}
 
 	// All retries exhausted
-	errMsg := fmt.Sprintf("compensation failed after %d retries: %v", maxRetries, lastErr)
+	errMsg := fmt.Sprintf("%s %d retries: %v", compensationFailurePrefix, maxRetries, lastErr)
 	_ = e.updateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
 	if lastErr != nil {
-		return fmt.Errorf("compensation failed after %d retries: %w: %w", maxRetries, ErrCompensationFailed, lastErr)
+		return fmt.Errorf("%s %d retries: %w: %w", compensationFailurePrefix, maxRetries, ErrCompensationFailed, lastErr)
 	}
 	return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 }
