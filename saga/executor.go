@@ -30,6 +30,11 @@ var (
 	ErrSigningFailed = errors.New("request signing failed")
 )
 
+// compensationFailurePrefix is the prefix persisted to a step's LastError when
+// its compensation fails after all retries. The coordinator uses it to
+// recognize compensation-failed steps persisted before a crash.
+const compensationFailurePrefix = "compensation failed after"
+
 // ExecutorConfig holds configuration for the Executor.
 type ExecutorConfig struct {
 	// HTTPTimeout is the timeout for a single HTTP request (default: 30s).
@@ -100,6 +105,10 @@ func (e *Executor) incrementStepRetry(ctx context.Context, stepID string) error 
 // ExecuteStep executes a synchronous step's forward action.
 // Returns nil on success, ErrStepRetryable if retry is possible, ErrStepFatal if no more retries.
 func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step, allSteps []*Step) error {
+	// A new attempt begins: drop any stale LastError persisted by an earlier
+	// retry, so failure paths that do not assign it report the current error.
+	step.LastError = ""
+
 	// Update step status to running
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
 		return fmt.Errorf("failed to update step status to running: %w", err)
@@ -187,6 +196,10 @@ func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step,
 // ExecuteAsyncStep executes an asynchronous step's forward action and sets up polling.
 // Returns nil on successful submission (step enters polling state).
 func (e *Executor) ExecuteAsyncStep(ctx context.Context, tx *Transaction, step *Step, allSteps []*Step) error {
+	// A new attempt begins: drop any stale LastError persisted by an earlier
+	// retry, so failure paths that do not assign it report the current error.
+	step.LastError = ""
+
 	// Update step status to running
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
 		return fmt.Errorf("failed to update step status to running: %w", err)
@@ -300,7 +313,7 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	// Render compensate URL
 	renderedURL, err := RenderURL(step.CompensateURL, templateData)
 	if err != nil {
-		errMsg := fmt.Sprintf("failed to render compensate URL: %v", err)
+		errMsg := fmt.Sprintf("%s 0 retries: failed to render compensate URL: %v", compensationFailurePrefix, err)
 		e.store.UpdateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
 		return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 	}
@@ -310,7 +323,7 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	if step.CompensatePayload != nil {
 		bodyBytes, err = RenderPayloadJSON(step.CompensatePayload, templateData)
 		if err != nil {
-			errMsg := fmt.Sprintf("failed to render compensate payload: %v", err)
+			errMsg := fmt.Sprintf("%s 0 retries: failed to render compensate payload: %v", compensationFailurePrefix, err)
 			e.store.UpdateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
 			return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 		}
@@ -382,10 +395,10 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	}
 
 	// All retries exhausted
-	errMsg := fmt.Sprintf("compensation failed after %d retries: %v", maxRetries, lastErr)
+	errMsg := fmt.Sprintf("%s %d retries: %v", compensationFailurePrefix, maxRetries, lastErr)
 	_ = e.updateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
 	if lastErr != nil {
-		return fmt.Errorf("%s: %w: %w", errMsg, ErrCompensationFailed, lastErr)
+		return fmt.Errorf("%s %d retries: %w: %w", compensationFailurePrefix, maxRetries, ErrCompensationFailed, lastErr)
 	}
 	return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 }

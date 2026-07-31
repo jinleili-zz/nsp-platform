@@ -1050,3 +1050,401 @@ func TestIntegration_ConcurrentMultiInstance(t *testing.T) {
 	}
 	t.Logf("TC-13 PASS: %d/20 transactions succeeded across 3 instances", succeeded)
 }
+
+// ---------------------------------------------------------------------------
+// TC-14  Forward fail + compensation OK → LastError keeps root cause
+// ---------------------------------------------------------------------------
+
+func TestIntegration_ForwardFailCompensateOKLastError(t *testing.T) {
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		case strings.Contains(r.URL.Path, "/orders") && r.Method == "POST":
+			// 业务失败封套：HTTP 200 但 code != "0"
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"4001","message":"insufficient balance"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc14-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc14-forward-fail-comp-ok").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "创建订单", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/orders",
+			ActionPayload:    map[string]any{"user_id": "U-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/orders/cancel",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-14 FAIL: %v", err)
+	}
+
+	// 新语义：补偿成功时，LastError 保留正向失败根因（步骤定位+错误）
+	if !strings.Contains(st.LastError, "创建订单") || !strings.Contains(st.LastError, "4001") {
+		t.Fatalf("TC-14 FAIL: LastError should contain failed step name and cause, got %q", st.LastError)
+	}
+	if strings.Contains(st.LastError, "compensation completed") {
+		t.Fatalf("TC-14 FAIL: LastError should not be overwritten by compensation note, got %q", st.LastError)
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-14 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "compensated" {
+		t.Fatalf("TC-14 FAIL: step[0] expected compensated, got %s", st.Steps[0].Status)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "4001") {
+		t.Fatalf("TC-14 FAIL: step[1] expected failed with cause, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-14 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
+
+// ---------------------------------------------------------------------------
+// TC-15  Forward fail + compensation also fails → LastError records compensation failure
+// ---------------------------------------------------------------------------
+
+func TestIntegration_ForwardFailCompensateFailLastError(t *testing.T) {
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			// 补偿动作也返回业务失败
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"5001","message":"release failed"}`))
+		case strings.Contains(r.URL.Path, "/orders") && r.Method == "POST":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"4001","message":"insufficient balance"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc15-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc15-forward-fail-comp-fail").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "创建订单", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/orders",
+			ActionPayload:    map[string]any{"user_id": "U-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/orders/cancel",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-15 FAIL: %v", err)
+	}
+
+	// 新语义：补偿失败时，LastError 带固定前缀并记录补偿失败信息
+	if !strings.HasPrefix(st.LastError, "compensation partially failed") {
+		t.Fatalf("TC-15 FAIL: LastError should keep machine-greppable prefix, got %q", st.LastError)
+	}
+	if !strings.Contains(st.LastError, "扣减库存") || !strings.Contains(st.LastError, "5001") {
+		t.Fatalf("TC-15 FAIL: LastError should contain compensated step name and cause, got %q", st.LastError)
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-15 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "failed" || !strings.HasPrefix(st.Steps[0].LastError, "compensation failed after") {
+		t.Fatalf("TC-15 FAIL: step[0] expected compensation failure, got %s / %q", st.Steps[0].Status, st.Steps[0].LastError)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "4001") {
+		t.Fatalf("TC-15 FAIL: step[1] expected forward failure, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-15 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
+
+// ---------------------------------------------------------------------------
+// TC-16  Async step submit rejected by business envelope → LastError keeps step identity
+// ---------------------------------------------------------------------------
+
+func TestIntegration_AsyncSubmitFailLastError(t *testing.T) {
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		case strings.Contains(r.URL.Path, "/payment/charge"):
+			// 异步步骤提交即被业务封套拒绝：HTTP 200 但 code != "0"
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"code":"4001","message":"insufficient balance"}`))
+		case strings.Contains(r.URL.Path, "/payment/status"):
+			// 不会被执行到（提交即失败），仅为满足 Build 校验提供可达 PollURL
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"status": "success"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc16-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc16-async-submit-fail").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "支付扣款", Type: StepTypeAsync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/payment/charge",
+			ActionPayload:    map[string]any{"user_id": "U-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/payment/cancel",
+			PollURL:          svc.URL + "/payment/status",
+			PollMethod:       "GET",
+			PollIntervalSec:  1,
+			PollMaxTimes:     5,
+			PollSuccessPath:  "$.status",
+			PollSuccessValue: "success",
+			PollFailurePath:  "$.status",
+			PollFailureValue: "failed",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-16 FAIL: %v", err)
+	}
+
+	// 新语义：异步步骤提交失败时，LastError 保留步骤定位+错误根因
+	if !strings.Contains(st.LastError, "支付扣款") || !strings.Contains(st.LastError, "4001") {
+		t.Fatalf("TC-16 FAIL: LastError should contain failed step name and cause, got %q", st.LastError)
+	}
+	if strings.Contains(st.LastError, "compensation completed") {
+		t.Fatalf("TC-16 FAIL: LastError should not be overwritten by compensation note, got %q", st.LastError)
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-16 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "compensated" {
+		t.Fatalf("TC-16 FAIL: step[0] expected compensated, got %s", st.Steps[0].Status)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "4001") {
+		t.Fatalf("TC-16 FAIL: step[1] expected failed with cause, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-16 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
+
+// ---------------------------------------------------------------------------
+// TC-17  Async step poll failure (notify branch) → LastError keeps step identity + poll cause
+// ---------------------------------------------------------------------------
+
+func TestIntegration_AsyncPollFailKeepsCause(t *testing.T) {
+	compensateCalled := int32(0)
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/stock/deduct"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"deducted": true})
+		case strings.Contains(r.URL.Path, "/stock/rollback"):
+			atomic.AddInt32(&compensateCalled, 1)
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		case strings.Contains(r.URL.Path, "/config/apply"):
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"task_id": "TASK-900"})
+		case strings.Contains(r.URL.Path, "/config/status"):
+			// poll 返回匹配 PollFailureValue 的失败状态
+			writeIntegrationSuccessEnvelope(t, w, map[string]any{"status": "failed"})
+		case strings.Contains(r.URL.Path, "/config/rollback"):
+			writeIntegrationSuccessEnvelope(t, w, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer svc.Close()
+
+	engine := newTestEngine(t, "tc17-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	def, err := NewSaga("tc17-async-poll-fail-cause").
+		AddStep(Step{
+			Name: "扣减库存", Type: StepTypeSync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/stock/deduct",
+			ActionPayload:    map[string]any{"item_id": "SKU-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/stock/rollback",
+		}).
+		AddStep(Step{
+			Name: "设备配置下发", Type: StepTypeAsync, MaxRetry: 1,
+			ActionMethod: "POST", ActionURL: svc.URL + "/config/apply",
+			ActionPayload:    map[string]any{"device_id": "DEV-001"},
+			CompensateMethod: "POST", CompensateURL: svc.URL + "/config/rollback",
+			PollURL:          svc.URL + "/config/status?task_id={action_response.task_id}",
+			PollMethod:       "GET",
+			PollIntervalSec:  1,
+			PollMaxTimes:     10,
+			PollSuccessPath:  "$.status",
+			PollSuccessValue: "success",
+			PollFailurePath:  "$.status",
+			PollFailureValue: "failed",
+		}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	txID, err := engine.Submit(ctx, def)
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-17 FAIL: %v", err)
+	}
+
+	// poll notify 分支也必须保留步骤身份与 poller 持久化的真实失败原因
+	if !strings.Contains(st.LastError, "step[1] 设备配置下发 failed:") {
+		t.Fatalf("TC-17 FAIL: LastError should contain step identity, got %q", st.LastError)
+	}
+	if st.LastError == "async step failed or timed out" || strings.Contains(st.LastError, "async step failed or timed out") {
+		t.Fatalf("TC-17 FAIL: LastError should not be the generic notify-branch reason, got %q", st.LastError)
+	}
+	// poller 在 notify 前持久化到步骤行的文案（见 poller.go handlePollFailure）
+	if !strings.Contains(st.LastError, "poll returned failure value") {
+		t.Fatalf("TC-17 FAIL: LastError should contain the persisted poll cause, got %q", st.LastError)
+	}
+	if atomic.LoadInt32(&compensateCalled) < 1 {
+		t.Fatalf("TC-17 FAIL: preceding sync step compensation not called")
+	}
+	if len(st.Steps) != 2 {
+		t.Fatalf("TC-17 FAIL: expected 2 steps, got %d", len(st.Steps))
+	}
+	if st.Steps[0].Status != "compensated" {
+		t.Fatalf("TC-17 FAIL: step[0] expected compensated, got %s", st.Steps[0].Status)
+	}
+	if st.Steps[1].Status != "failed" || !strings.Contains(st.Steps[1].LastError, "poll returned failure value") {
+		t.Fatalf("TC-17 FAIL: step[1] expected failed with poll cause, got %s / %q", st.Steps[1].Status, st.Steps[1].LastError)
+	}
+	t.Logf("TC-17 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
+
+// ---------------------------------------------------------------------------
+// TC-18  Recovery of a compensating tx whose compensation failed pre-crash
+//         → terminal LastError keeps "compensation partially failed" prefix
+// ---------------------------------------------------------------------------
+
+func TestIntegration_RecoveryPreservesCompensationFailure(t *testing.T) {
+	engine := newTestEngine(t, "tc18-inst1")
+	cleanTables(t, engine.DB())
+	ctx := context.Background()
+
+	// 直接插入"实例 A 补偿失败后、写事务终态前崩溃"的现场：
+	//   - 事务停留在 compensating，last_error 仍是正向根因，锁已过期（实例 A 崩溃）
+	//   - step[0] 补偿失败：status=failed 且 last_error 带 executor 的补偿失败前缀
+	//   - step[1] 正向失败元凶：status=failed，无补偿前缀
+	// timeout_at 置为未来，避免 timeoutScanner 插手；恢复扫描凭过期锁认领该事务。
+	const (
+		txID    = "tc18-tx-0001"
+		step0ID = "tc18-step-0001"
+		step1ID = "tc18-step-0002"
+	)
+	rootCause := `step[1] 创建订单 failed: HTTP 200: response code="4001": {"code":"4001","message":"insufficient balance"}`
+	compFailure := `compensation failed after 1 retries: HTTP 200: response code="5001": {"code":"5001","message":"release failed"}`
+
+	_, err := engine.DB().Exec(`
+		INSERT INTO saga_transactions (id, status, payload, current_step, created_at, updated_at, timeout_at, retry_count, last_error, locked_by, locked_until)
+		VALUES ($1, 'compensating', '{}', 1, NOW(), NOW(), NOW() + interval '1 hour', 0, $2, 'tc18-crashed-inst', NOW() - interval '1 minute')`,
+		txID, rootCause)
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: insert transaction: %v", err)
+	}
+
+	_, err = engine.DB().Exec(`
+		INSERT INTO saga_steps (id, transaction_id, step_index, name, step_type, status,
+			action_method, action_url, compensate_method, compensate_url, max_retry, last_error)
+		VALUES ($1, $2, 0, '扣减库存', 'sync', 'failed',
+			'POST', 'http://example.com/stock/deduct', 'POST', 'http://example.com/stock/rollback', 1, $3)`,
+		step0ID, txID, compFailure)
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: insert step[0]: %v", err)
+	}
+
+	_, err = engine.DB().Exec(`
+		INSERT INTO saga_steps (id, transaction_id, step_index, name, step_type, status,
+			action_method, action_url, compensate_method, compensate_url, max_retry, last_error)
+		VALUES ($1, $2, 1, '创建订单', 'sync', 'failed',
+			'POST', 'http://example.com/orders', 'POST', 'http://example.com/orders/cancel', 1, $3)`,
+		step1ID, txID, `HTTP 200: response code="4001": {"code":"4001","message":"insufficient balance"}`)
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: insert step[1]: %v", err)
+	}
+
+	// 启动 engine：启动时的恢复扫描会认领过期锁的 compensating 事务并重走补偿收尾
+	engine.Start(ctx)
+	defer engine.Stop()
+
+	st, err := waitForStatus(ctx, engine, txID, 30*time.Second, "failed")
+	if err != nil {
+		t.Fatalf("TC-18 FAIL: %v", err)
+	}
+
+	// 恢复重驱动时必须从步骤行重建补偿失败，而不是只写正向根因
+	if !strings.HasPrefix(st.LastError, "compensation partially failed") {
+		t.Fatalf("TC-18 FAIL: LastError should keep machine-greppable prefix, got %q", st.LastError)
+	}
+	if !strings.Contains(st.LastError, "扣减库存") || !strings.Contains(st.LastError, "5001") {
+		t.Fatalf("TC-18 FAIL: LastError should contain compensated step name and cause, got %q", st.LastError)
+	}
+	t.Logf("TC-18 PASS: txID=%s LastError=%q", txID, st.LastError)
+}
