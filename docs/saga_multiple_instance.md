@@ -2,7 +2,7 @@
 
 ## 1. 背景与问题
 
-当前 SAGA 模块（nsp-common/pkg/saga/）部署为单副本时工作正常，但当 TOP-NSP 水平扩展为多副本时，Coordinator
+当前 SAGA 模块（nsp-platform/saga/）部署为单副本时工作正常，但当 TOP-NSP 水平扩展为多副本时，Coordinator
 层存在事务被多副本重复驱动的风险。
 
 ### 1.1 现状：哪些是安全的

@@ -1,6 +1,6 @@
 # Logger 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/logger`
+> 包路径：`github.com/jinleili-zz/nsp-platform/logger`
 
 ## 功能说明
 
@@ -98,7 +98,7 @@ package main
 import (
     "context"
 
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func main() {
@@ -133,7 +133,7 @@ func main() {
 package main
 
 import (
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func main() {
@@ -180,8 +180,8 @@ func main() {
 ```go
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func setupRouter() *gin.Engine {
@@ -209,7 +209,7 @@ import (
     "time"
 
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func accessLogMiddleware() gin.HandlerFunc {

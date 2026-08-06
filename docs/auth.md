@@ -1,6 +1,6 @@
 # Auth 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/auth`
+> 包路径：`github.com/jinleili-zz/nsp-platform/auth`
 
 ## 功能说明
 
@@ -109,7 +109,7 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -171,7 +171,7 @@ import (
     "net/http"
     "strings"
 
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -229,7 +229,7 @@ import (
     "net/http"
 
     "github.com/go-resty/resty/v2"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -297,9 +297,9 @@ signature = hex(HMAC-SHA256(SecretKey, StringToSign))
 ```go
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/auth"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func orderHandler(c *gin.Context) {

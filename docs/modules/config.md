@@ -1,6 +1,6 @@
 # Config 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/config`
+> 包路径：`github.com/jinleili-zz/nsp-platform/config`
 
 ## 功能说明
 
@@ -97,7 +97,7 @@ import (
     "fmt"
     "time"
 
-    "github.com/paic/nsp-common/pkg/config"
+    "github.com/jinleili-zz/nsp-platform/config"
 )
 
 // 配置结构体（字段标签使用 mapstructure）
@@ -202,8 +202,8 @@ package main
 import (
     "sync"
 
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 var (
@@ -304,8 +304,8 @@ func loadWithPaths() (*AppConfig, error) {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func initLogger(cfg LogConfig) error {
@@ -324,8 +324,8 @@ func initLogger(cfg LogConfig) error {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/lock"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/lock"
 )
 
 func initLockClient(cfg RedisConfig) (lock.Client, error) {

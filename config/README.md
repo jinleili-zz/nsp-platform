@@ -2,17 +2,16 @@
 
 ## 实现概述
 
-已在 `nsp_platform/nsp-common/pkg/config/` 目录下实现了统一的配置管理 SDK，封装了 `github.com/spf13/viper` 作为底层实现。
+已在 `nsp_platform/nsp-platform/config/` 目录下实现了统一的配置管理 SDK，封装了 `github.com/spf13/viper` 作为底层实现。
 
 ## 文件结构
 
 ```
-nsp-common/
-└── pkg/
-    └── config/
-        ├── config.go        # 对外接口定义
-        ├── viper.go         # viper 实现
-        └── config_test.go   # 单元测试
+nsp-platform/
+└── config/
+    ├── config.go        # 对外接口定义
+    ├── viper.go         # viper 实现
+    └── config_test.go   # 单元测试
 ```
 
 ## 核心组件

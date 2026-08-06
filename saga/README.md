@@ -516,9 +516,9 @@ docker run -d --name saga-postgres \
 # 执行迁移
 docker exec -i saga-postgres psql -U saga -d saga_test < migrations/saga.sql
 
-# 运行测试
-cd nsp-common/pkg/saga
-TEST_DSN="postgres://saga:saga123@localhost:5432/saga_test?sslmode=disable" go test -v
+# 运行测试（DSN 从环境变量读取，格式: postgres://<user>:<pass>@<host>:5432/<db>?sslmode=disable）
+cd saga
+TEST_DSN="$TEST_DSN" go test -v
 ```
 
 ---
@@ -633,19 +633,20 @@ FOR UPDATE SKIP LOCKED
 ## 文件结构
 
 ```
-nsp-common/
-├── migrations/
-│   └── saga.sql                   # 数据库建表脚本
-└── pkg/saga/
+nsp-platform/
+└── saga/
+    ├── migrations/
+    │   └── saga.sql               # 数据库建表脚本
+    ├── observer/                  # 只读观测查询层（Reader）
     ├── coordinator.go             # 协调器（状态机驱动）
     ├── definition.go              # SAGA/Step 定义结构
     ├── engine.go                  # 引擎入口 API
     ├── executor.go                # HTTP 执行器
     ├── jsonpath.go                # JSONPath 解析
     ├── poller.go                  # 异步轮询器
-    ├── saga_test.go               # 单元测试
-    ├── saga_integration_test.go   # 多实例集成测试
     ├── store.go                   # PostgreSQL 持久化
     ├── template.go                # 模板变量渲染
+    ├── saga_test.go               # 单元测试
+    ├── saga_integration_test.go   # 多实例集成测试
     └── README.md                  # 本文档
 ```

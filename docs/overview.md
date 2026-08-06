@@ -1,7 +1,7 @@
 # NSP Platform 开发者总览
 
-> 模块路径：`github.com/paic/nsp-common`
-> Go 版本：1.24+
+> 模块路径：`github.com/jinleili-zz/nsp-platform`
+> Go 版本：1.25+
 
 本文档覆盖跨模块的核心内容：架构总览、快速接入、中间件链与请求生命周期、FAQ 与故障排查。
 各模块的详细 API 和配置，请参阅同目录下对应的专题文档。
@@ -24,11 +24,11 @@
 ```
 ┌─────────────────────────────────────────────────────┐
 │                   nsp-demo（示例应用）                │
-│  cmd/server  cmd/testclient  cmd/lock-demo  ...      │
+│examples/server examples/testclient examples/lock-demo│
 └───────────────────────┬─────────────────────────────┘
                         │ import
 ┌───────────────────────▼─────────────────────────────┐
-│              nsp-common（公共基础库）                  │
+│              nsp-platform（公共基础库）                │
 │                                                     │
 │  ┌─────────┐  ┌──────┐  ┌──────┐  ┌────────┐      │
 │  │ logger  │  │trace │  │ auth │  │ config │      │
@@ -44,13 +44,13 @@
 
 | 模块 | 包路径 | 职责 |
 |------|--------|------|
-| **logger** | `pkg/logger` | 统一结构化日志，支持三分类体系（Access/Platform/Business）和日志轮转 |
-| **trace** | `pkg/trace` | 分布式链路追踪，B3 协议 Header 传播，自动关联日志 trace_id |
-| **auth** | `pkg/auth` | AK/SK HMAC-SHA256 签名认证，防篡改、防重放 |
-| **config** | `pkg/config` | 统一配置加载，支持热更新、环境变量覆盖、严格校验 |
-| **lock** | `pkg/lock` | 分布式锁，基于 Redis Cluster，支持 Watchdog 自动续期 |
-| **saga** | `pkg/saga` | SAGA 分布式事务，自动补偿回滚，支持同步/异步步骤 |
-| **taskqueue** | `pkg/taskqueue` | 异步任务投递与队列巡检抽象，当前提供 Asynq 适配与 Reply/Trace/Metadata 透传 |
+| **logger** | `github.com/jinleili-zz/nsp-platform/logger` | 统一结构化日志，支持三分类体系（Access/Platform/Business）和日志轮转 |
+| **trace** | `github.com/jinleili-zz/nsp-platform/trace` | 分布式链路追踪，B3 协议 Header 传播，自动关联日志 trace_id |
+| **auth** | `github.com/jinleili-zz/nsp-platform/auth` | AK/SK HMAC-SHA256 签名认证，防篡改、防重放 |
+| **config** | `github.com/jinleili-zz/nsp-platform/config` | 统一配置加载，支持热更新、环境变量覆盖、严格校验 |
+| **lock** | `github.com/jinleili-zz/nsp-platform/lock` | 分布式锁，基于 Redis Cluster，支持 Watchdog 自动续期 |
+| **saga** | `github.com/jinleili-zz/nsp-platform/saga` | SAGA 分布式事务，自动补偿回滚，支持同步/异步步骤 |
+| **taskqueue** | `github.com/jinleili-zz/nsp-platform/taskqueue` | 异步任务投递与队列巡检抽象，当前提供 Asynq 适配与 Reply/Trace/Metadata 透传 |
 
 ### 设计原则
 
@@ -71,9 +71,9 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/auth"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func main() {
@@ -127,11 +127,36 @@ func main() {
 
 ```go
 r := gin.New()
-r.Use(middleware.GinRecovery())               // 1. 捕获 panic，防止服务崩溃
-r.Use(trace.TraceMiddleware(instanceId))      // 2. 注入 trace_id / span_id
-r.Use(logger.AccessLogMiddleware())           // 3. 记录访问日志（需 trace 先注入）
-r.Use(auth.AKSKAuthMiddleware(verifier, opt)) // 4. 验证 AK/SK 签名
+r.Use(gin.Recovery())                           // 1. 捕获 panic，防止服务崩溃（Gin 内置）
+r.Use(trace.TraceMiddleware(instanceId))        // 2. 注入 trace_id / span_id
+r.Use(accessLogMiddleware())                    // 3. 记录访问日志（基于 logger.LogAccess，需 trace 先注入）
+r.Use(auth.AKSKAuthMiddleware(verifier, opt))   // 4. 验证 AK/SK 签名
 // Handler 接收到完整的请求上下文
+```
+
+平台未内置 Gin 访问日志中间件，需基于 `logger.LogAccess` 自行组装（trace 已由上一步注入）：
+
+```go
+// accessLogMiddleware 记录每个请求的访问日志。
+func accessLogMiddleware() gin.HandlerFunc {
+    return func(c *gin.Context) {
+        start := time.Now()
+        c.Next()
+
+        entry := &logger.AccessLogEntry{
+            Method:    c.Request.Method,
+            Path:      c.Request.URL.Path,
+            ClientIP:  c.ClientIP(),
+            Status:    c.Writer.Status(),
+            LatencyMS: time.Since(start).Milliseconds(),
+        }
+        if tc, ok := trace.TraceFromGin(c); ok {
+            entry.TraceID = tc.TraceID
+            entry.SpanID = tc.SpanId
+        }
+        logger.LogAccess(c.Request.Context(), entry)
+    }
+}
 ```
 
 ### Context 流转图
@@ -150,8 +175,8 @@ HTTP 请求
     │ logger.ContextWithSpanID(ctx, tc.SpanId)
     │ 响应头写入 X-B3-TraceId / X-Request-Id
     ▼
-[AccessLogMiddleware]
-    │ 从 ctx 读取 trace_id / span_id 写入访问日志
+[访问日志中间件（LogAccess）]
+    │ 从 ctx / gin.Context 读取 trace_id / span_id，调用 logger.LogAccess 写入访问日志
     ▼
 [AKSKAuthMiddleware]
     │ 验证签名，成功后：
@@ -201,7 +226,7 @@ func (s *OrderService) Create(ctx context.Context, req *CreateOrderReq) (*Order,
 **Q：日志中没有 `trace_id` 字段，如何排查？**
 
 A：检查以下两点：
-1. `TraceMiddleware` 是否在 Logger 中间件**之前**注册
+1. `TraceMiddleware` 是否在访问日志中间件（调用 `logger.LogAccess` 的中间件）**之前**注册
 2. 日志调用是否使用了 `xxxContext(ctx, ...)` 形式，普通 `logger.Info(...)` 不会自动提取 trace 信息
 
 ---
@@ -218,7 +243,7 @@ A：常见原因：
 
 **Q：分布式锁 `Acquire` 一直阻塞不返回？**
 
-A：`Acquire` 默认最多重试 32 次，每次间隔约 100ms，总计约 3.2 秒。若超出，返回 `ErrNotAcquired`。若确实阻塞：
+A：`Acquire` 默认最多重试 32 次（`RetryCount`），每次间隔 `RetryDelay`（默认 100ms）并叠加随机抖动，实际约 100–150ms，总计约 3.2–4.8 秒，超出后返回 `ErrNotAcquired`。若确实阻塞：
 1. 检查 Redis 连接是否正常
 2. 传入的 `ctx` 是否设置了合理的 Deadline：`ctx, cancel := context.WithTimeout(ctx, 5*time.Second)`
 3. 检查是否有其他节点持有锁但未释放（如程序崩溃），等待 TTL 自动过期
@@ -234,12 +259,12 @@ A：检查：
 
 ---
 
-**Q：TaskQueue 的 Workflow 一直处于 Running 状态，步骤不推进？**
+**Q：编排侧提交任务后等不到回复（Reply），自身流程卡住不推进？**
 
-A：最常见原因是编排侧没有消费 `CallbackQueue`。需要确认：
-1. 编排侧已注册并启动对 `CallbackQueue` 的消费
-2. Worker 侧 Handler 内确实调用了 `sender.Success` 或 `sender.Fail`
-3. Broker（Redis / RocketMQ）连接正常，消息未积压
+A：平台采用「普通任务 + Reply」模型，回复不会自动产生，需业务自行投递。排查：
+1. Producer 提交任务时是否设置了 `task.Reply = &taskqueue.ReplySpec{Queue: "xxx"}`，且队列名与编排侧消费的队列一致
+2. Worker 侧 Handler 是否读取 `task.Reply` 并向该队列重新投递一条回复任务（Handler 返回 `error` 仅表示任务失败，不会自动产生回复）
+3. Broker 连接正常、消息未积压；当前仅提供基于 Redis 的 Asynq 适配
 
 ---
 

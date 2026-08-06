@@ -1,6 +1,6 @@
 # Lock 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/lock`
+> 包路径：`github.com/jinleili-zz/nsp-platform/lock`
 
 ## 功能说明
 
@@ -104,7 +104,7 @@ import (
     "fmt"
     "time"
 
-    "github.com/paic/nsp-common/pkg/lock"
+    "github.com/jinleili-zz/nsp-platform/lock"
 )
 
 func main() {
@@ -240,8 +240,8 @@ func acquireWithTimeout(client lock.Client, resourceID string) error {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/lock"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/lock"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func processWithLock(ctx context.Context, client lock.Client, orderID string) error {
@@ -276,8 +276,8 @@ import (
     "net/http"
 
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/lock"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/lock"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 type PaymentHandler struct {
