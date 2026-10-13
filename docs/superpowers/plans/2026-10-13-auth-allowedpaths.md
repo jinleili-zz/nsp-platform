@@ -600,15 +600,17 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 
 ### Task 6: 全量验证
 
-- [ ] **Step 1: 全仓库测试（含 race）**
+- [x] **Step 1: 全仓库测试（含 race）**
 
 Run: `go test ./... -race 2>&1 | tail -20`
 Expected: 全部 ok，FAIL 0（不依赖 PG/Redis；pre-commit 钩子此前已验证同样命令可跑通）
+Actual（2026-10-13）：除 saga 包 `TestIntegration_*` 外全部 ok（含 `./auth -race`）。集成测试失败均为 `dial tcp [::1]:5432: connection refused`——本机无 PG 的已知环境限制（与 pre-commit 钩子跳过 TestIntegration 的原因一致），非本次改动引入。
 
-- [ ] **Step 2: 竞态与格式检查**
+- [x] **Step 2: 竞态与格式检查**
 
 Run: `go vet ./auth ./examples/... && gofmt -l auth examples`
 Expected: 无输出（vet 通过、gfmt 无未格式化文件）
+Actual（2026-10-13）：vet 通过；`gofmt -l` 列出的 3 个 examples 文件偏差已核实为 main 上既有（doc 注释风格，波及 config/viper.go、logger/* 等未改动文件），本次新增行经 `gofmt -d` 确认无新偏差。auth 包干净。
 
 - [ ] **Step 3: 验证完成后等待用户决定是否提交代码（创建 PR）**
 
