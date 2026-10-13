@@ -35,7 +35,7 @@
 - Modify: `auth/middleware.go`（文件末尾追加函数）
 - Test: `auth/auth_test.go`（文件末尾追加测试）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `auth/auth_test.go` 文件末尾追加（import 块无需改动，本测试只用已有依赖）：
 
@@ -73,12 +73,12 @@ func TestPathAllowed(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `go test ./auth -run TestPathAllowed -v`
 Expected: 编译失败，`undefined: pathAllowed`
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 在 `auth/middleware.go` 文件末尾追加（`strings` 已在该文件 import）：
 
@@ -123,12 +123,12 @@ func matchPathPrefix(prefix, path string) bool {
 }
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `go test ./auth -run TestPathAllowed -v`
 Expected: PASS（13 个子测试全过）
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add auth/middleware.go auth/auth_test.go
