@@ -480,7 +480,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 **Files:**
 - Modify: `examples/server/main.go:58-71`（凭证配置块）
 
-- [ ] **Step 1: 给 demo-ak 加 AllowedPaths**
+- [x] **Step 1: 给 demo-ak 加 AllowedPaths**
 
 将凭证配置改为（test-ak 保持不配置，演示向后兼容；demo-ak 限制为只可访问 `/hello` 与 `/user`，这些是 example 已注册的路由）：
 
@@ -504,12 +504,12 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 	})
 ```
 
-- [ ] **Step 2: 编译验证**
+- [x] **Step 2: 编译验证**
 
 Run: `go build ./examples/...`
 Expected: 无输出（编译通过）
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add examples/server/main.go
