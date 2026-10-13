@@ -145,7 +145,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 - Modify: `auth/aksk.go`（哨兵错误块约 58-85 行；`ErrorToHTTPStatus` 约在 464 行）
 - Test: `auth/auth_test.go`（`TestErrorToHTTPStatus` 表约 503-525 行）
 
-- [ ] **Step 1: 扩展失败测试**
+- [x] **Step 1: 扩展失败测试**
 
 在 `auth/auth_test.go` 的 `TestErrorToHTTPStatus` 测试表中、`{ErrSignatureMismatch, http.StatusUnauthorized},` 之后、`{errors.New("unknown error"), http.StatusInternalServerError},` 之前插入一行：
 
@@ -153,12 +153,12 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 		{ErrAccessDenied, http.StatusForbidden},
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `go test ./auth -run TestErrorToHTTPStatus -v`
 Expected: 编译失败，`undefined: ErrAccessDenied`
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 3a. 在 `auth/aksk.go` 哨兵错误块中（`ErrBodyTooLarge` 定义之后）追加：
 
@@ -200,12 +200,12 @@ func ErrorToHTTPStatus(err error) int {
 }
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `go test ./auth -run TestErrorToHTTPStatus -v`
 Expected: PASS
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add auth/aksk.go auth/auth_test.go
