@@ -223,7 +223,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 - Modify: `auth/middleware.go`（`AKSKAuthMiddleware` 约 31-62 行）
 - Test: `auth/auth_test.go`（文件末尾追加）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `auth/auth_test.go` 文件末尾追加两个测试函数。注意：import 块需新增 `"strings"`（放在 `"strconv"` 与 `"testing"` 之间，保持字母序）；`errors` 已存在。
 
@@ -378,12 +378,12 @@ func TestAllowedPathsOnAuthFailed(t *testing.T) {
 
 注：`SegmentBoundaryNotMatched` 子测试请求的 `/api/v1/orders2` 未注册路由——中间件在路由匹配前（全局 Use）已 `Abort`，仍会返回 403 而非 404，这正是断言点。
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `go test ./auth -run 'TestAllowedPaths' -v`
 Expected: 编译失败，`unknown field 'AllowedPaths' in struct literal`
 
-- [ ] **Step 3: 写最小实现**
+- [x] **Step 3: 写最小实现**
 
 3a. `auth/store.go` 的 `Credential` 结构体，在 `Enabled` 字段后追加：
 
@@ -454,17 +454,17 @@ func handleAuthFailure(c *gin.Context, opt *MiddlewareOption, err error) {
 // before the request proceeds.
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `go test ./auth -run 'TestAllowedPaths|TestPathAllowed|TestErrorToHTTPStatus' -v`
 Expected: PASS（Task 1-3 全部测试）
 
-- [ ] **Step 5: 跑全量 auth 回归（含 race）**
+- [x] **Step 5: 跑全量 auth 回归（含 race）**
 
 Run: `go test ./auth -race -v 2>&1 | tail -20`
 Expected: 全部 PASS，无 DATA RACE——现有测试（`TestGinMiddlewareIntegration`、`TestSkipperBypass` 等）保持通过，验证向后兼容
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 git add auth/store.go auth/middleware.go auth/auth_test.go
