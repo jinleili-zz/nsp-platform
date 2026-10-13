@@ -32,6 +32,16 @@ type ConsumerConfig struct {
 	Logger asynq.Logger
 	// RuntimeLogger is the optional repository logger for wrapper runtime logs.
 	RuntimeLogger logger.Logger
+	// IsFailure decides whether an error returned by the handler counts as a failure.
+	// Returning false still retries the task, but the retried counter is NOT incremented,
+	// so the task is never archived (dead-lettered) due to exhausting retries.
+	// For rate limiting, set this so rate-limit errors return false. nil keeps asynq's
+	// default (every error counts as a failure).
+	IsFailure func(error) bool
+	// RetryDelayFunc computes the delay before a failed task is retried.
+	// nil keeps asynq's default exponential backoff. For rate limiting, combine it with
+	// a custom error type (e.g. RateLimitError) to schedule retries precisely.
+	RetryDelayFunc asynq.RetryDelayFunc
 }
 
 // Consumer implements taskqueue.Consumer using asynq.
@@ -67,6 +77,12 @@ func NewConsumer(opt asynq.RedisConnOpt, cfg ConsumerConfig) *Consumer {
 		asynqCfg.TaskCheckInterval = taskCheckInterval
 	}
 	asynqCfg.Logger = resolveFrameworkLogger(runtimeLog, cfg.Logger)
+	if cfg.IsFailure != nil {
+		asynqCfg.IsFailure = cfg.IsFailure
+	}
+	if cfg.RetryDelayFunc != nil {
+		asynqCfg.RetryDelayFunc = cfg.RetryDelayFunc
+	}
 
 	server := asynq.NewServer(opt, asynqCfg)
 
