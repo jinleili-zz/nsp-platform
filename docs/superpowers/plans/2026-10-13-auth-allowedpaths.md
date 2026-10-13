@@ -525,7 +525,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 **Files:**
 - Modify: `docs/modules/auth.md`
 
-- [ ] **Step 1: 更新 Credential 结构体文档（约 21-27 行）**
+- [x] **Step 1: 更新 Credential 结构体文档（约 21-27 行）**
 
 ```go
 // Credential 凭证结构体
@@ -538,13 +538,13 @@ type Credential struct {
 }
 ```
 
-- [ ] **Step 2: 在「功能说明」列表（第 9-12 行）末尾追加一项**
+- [x] **Step 2: 在「功能说明」列表（第 9-12 行）末尾追加一项**
 
 ```markdown
 - **API 访问限制**：按凭证配置允许的路径前缀（`AllowedPaths`），未配置则允许全部
 ```
 
-- [ ] **Step 3: 在「注意事项」之前新增一节「API 访问限制（AllowedPaths）」**
+- [x] **Step 3: 在「注意事项」之前新增一节「API 访问限制（AllowedPaths）」**
 
 ```markdown
 ---
@@ -581,13 +581,13 @@ credStore := auth.NewMemoryStore([]*auth.Credential{
 热更新：`MemoryStore.Add(cred)` 按 AK 整体覆盖凭证（含 `AllowedPaths`）。
 ```
 
-- [ ] **Step 4: 在「错误码映射」表（约 385-397 行）`ErrSignatureMismatch` 行后追加**
+- [x] **Step 4: 在「错误码映射」表（约 385-397 行）`ErrSignatureMismatch` 行后追加**
 
 ```markdown
 | `ErrAccessDenied` | 403 | 凭证未获授权访问该路径（AllowedPaths 限制） |
 ```
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add docs/modules/auth.md
