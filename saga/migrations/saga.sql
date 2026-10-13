@@ -155,3 +155,18 @@ CREATE INDEX IF NOT EXISTS idx_saga_tx_lock ON saga_transactions(locked_until)
 
 ALTER TABLE saga_steps
     ADD COLUMN IF NOT EXISTS auth_ak TEXT NOT NULL DEFAULT '';
+
+-- ============================================================================
+-- 幂等提交（SubmitOnce）：外部提交键与定义哈希
+-- 相同 external_key + 相同定义返回原 transaction ID；相同 key 不同定义报冲突。
+-- ============================================================================
+ALTER TABLE saga_transactions
+    ADD COLUMN IF NOT EXISTS external_key    VARCHAR(256),
+    ADD COLUMN IF NOT EXISTS definition_hash CHAR(64);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_saga_tx_external_key
+    ON saga_transactions(external_key)
+    WHERE external_key IS NOT NULL;
+
+COMMENT ON COLUMN saga_transactions.external_key IS '幂等提交键（SubmitOnce）';
+COMMENT ON COLUMN saga_transactions.definition_hash IS 'SAGA 定义规范化后的 SHA-256';

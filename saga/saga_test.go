@@ -828,6 +828,10 @@ func (s *mockStore) GetTransaction(ctx context.Context, id string) (*Transaction
 	return nil, nil
 }
 
+func (s *mockStore) GetTransactionByExternalKey(ctx context.Context, externalKey string) (*Transaction, error) {
+	return nil, nil
+}
+
 func (s *mockStore) UpdateTransactionStatus(ctx context.Context, id string, status TxStatus, lastError string) error {
 	return nil
 }

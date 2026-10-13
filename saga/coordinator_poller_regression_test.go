@@ -91,6 +91,15 @@ func (s *regressionStore) GetTransaction(ctx context.Context, id string) (*Trans
 	return cloneTransaction(s.txs[id]), nil
 }
 
+func (s *regressionStore) GetTransactionByExternalKey(ctx context.Context, externalKey string) (*Transaction, error) {
+	for _, tx := range s.txs {
+		if tx.ExternalKey == externalKey {
+			return tx, nil
+		}
+	}
+	return nil, nil
+}
+
 func (s *regressionStore) UpdateTransactionStatus(ctx context.Context, id string, status TxStatus, lastError string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

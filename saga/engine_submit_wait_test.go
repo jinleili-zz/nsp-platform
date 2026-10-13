@@ -33,6 +33,10 @@ func (s *submitAndWaitStore) GetTransaction(ctx context.Context, id string) (*Tr
 	return result.tx, result.err
 }
 
+func (s *submitAndWaitStore) GetTransactionByExternalKey(ctx context.Context, externalKey string) (*Transaction, error) {
+	return nil, nil
+}
+
 func (s *submitAndWaitStore) GetSteps(ctx context.Context, txID string) ([]*Step, error) {
 	if s.steps == nil {
 		return []*Step{
