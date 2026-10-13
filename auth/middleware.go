@@ -28,6 +28,8 @@ type MiddlewareOption struct {
 // AKSKAuthMiddleware creates a Gin middleware for AK/SK authentication.
 // It uses the provided Verifier to validate requests and stores the
 // authenticated credential in both gin.Context and request context.
+// It then enforces the credential's AllowedPaths restriction (if any)
+// before the request proceeds.
 func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Check if authentication should be skipped
@@ -39,13 +41,14 @@ func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFu
 		// Verify the request
 		cred, err := verifier.Verify(c.Request)
 		if err != nil {
-			// Authentication failed
-			if opt != nil && opt.OnAuthFailed != nil {
-				opt.OnAuthFailed(c, err)
-			} else {
-				defaultAuthFailedHandler(c, err)
-			}
-			c.Abort()
+			handleAuthFailure(c, opt, err)
+			return
+		}
+
+		// Authorization: AllowedPaths restricts accessible path prefixes
+		// (empty means allow all, backward compatible).
+		if !pathAllowed(cred.AllowedPaths, c.Request.URL.Path) {
+			handleAuthFailure(c, opt, ErrAccessDenied)
 			return
 		}
 
@@ -59,6 +62,18 @@ func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFu
 
 		c.Next()
 	}
+}
+
+// handleAuthFailure invokes the custom or default failure handler and
+// aborts the request chain. It is shared by authentication and
+// authorization failures.
+func handleAuthFailure(c *gin.Context, opt *MiddlewareOption, err error) {
+	if opt != nil && opt.OnAuthFailed != nil {
+		opt.OnAuthFailed(c, err)
+	} else {
+		defaultAuthFailedHandler(c, err)
+	}
+	c.Abort()
 }
 
 // defaultAuthFailedHandler is the default handler for authentication failures.

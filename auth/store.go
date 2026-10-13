@@ -18,6 +18,11 @@ type Credential struct {
 	Label string
 	// Enabled indicates whether the credential is active. False means authentication is rejected.
 	Enabled bool
+	// AllowedPaths lists the path prefixes this credential may access,
+	// matched per path segment (e.g. "/api/v1/orders" covers
+	// "/api/v1/orders/123" but not "/api/v1/orders2").
+	// Empty or nil means all paths are allowed (backward compatible).
+	AllowedPaths []string
 }
 
 // CredentialStore defines the interface for credential storage and retrieval.

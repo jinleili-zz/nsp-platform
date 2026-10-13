@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -615,5 +616,152 @@ func TestPathAllowed(t *testing.T) {
 				t.Errorf("pathAllowed(%v, %q) = %v, want %v", tt.allowed, tt.path, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestAllowedPathsAuthorization tests the per-credential path prefix
+// access control in the Gin middleware.
+func TestAllowedPathsAuthorization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	restrictedCred := &Credential{
+		AccessKey:    "restricted-ak-001",
+		SecretKey:    "restricted-sk-secret-001",
+		Label:        "restricted-service",
+		Enabled:      true,
+		AllowedPaths: []string{"/api/v1/orders"},
+	}
+	store := NewMemoryStore([]*Credential{testCred, restrictedCred})
+	nonceStore := NewMemoryNonceStore()
+	defer nonceStore.Stop()
+	verifier := NewVerifier(store, nonceStore, nil)
+
+	router := gin.New()
+	router.Use(AKSKAuthMiddleware(verifier, nil))
+
+	handlerCalled := false
+	register := func(path string) {
+		router.GET(path, func(c *gin.Context) {
+			handlerCalled = true
+			c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		})
+	}
+	register("/api/v1/orders")
+	register("/api/v1/payments")
+
+	doSignedGET := func(t *testing.T, ak, sk, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		signer := NewSigner(ak, sk)
+		req, err := http.NewRequest("GET", path, nil)
+		if err != nil {
+			t.Fatalf("Failed to create request: %v", err)
+		}
+		if err := signer.Sign(req); err != nil {
+			t.Fatalf("Failed to sign request: %v", err)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// Empty AllowedPaths (testCred) must keep allowing every path.
+	t.Run("EmptyAllowedPathsAllowsAll", func(t *testing.T) {
+		handlerCalled = false
+		w := doSignedGET(t, testCred.AccessKey, testCred.SecretKey, "/api/v1/payments")
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if !handlerCalled {
+			t.Error("Expected handler to be called")
+		}
+	})
+
+	t.Run("AllowedPrefixHit", func(t *testing.T) {
+		handlerCalled = false
+		w := doSignedGET(t, restrictedCred.AccessKey, restrictedCred.SecretKey, "/api/v1/orders")
+		if w.Code != http.StatusOK {
+			t.Errorf("Expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if !handlerCalled {
+			t.Error("Expected handler to be called")
+		}
+	})
+
+	t.Run("AllowedPrefixMissReturns403", func(t *testing.T) {
+		handlerCalled = false
+		w := doSignedGET(t, restrictedCred.AccessKey, restrictedCred.SecretKey, "/api/v1/payments")
+		if w.Code != http.StatusForbidden {
+			t.Errorf("Expected status 403, got %d: %s", w.Code, w.Body.String())
+		}
+		if handlerCalled {
+			t.Error("Expected handler NOT to be called after 403")
+		}
+		expected := `{"code":403,"message":"requested path is not allowed"}`
+		if strings.TrimSpace(w.Body.String()) != expected {
+			t.Errorf("Expected body %s, got %s", expected, w.Body.String())
+		}
+	})
+
+	t.Run("SegmentBoundaryNotMatched", func(t *testing.T) {
+		handlerCalled = false
+		// "/api/v1/orders" prefix must not match "/api/v1/orders2"
+		w := doSignedGET(t, restrictedCred.AccessKey, restrictedCred.SecretKey, "/api/v1/orders2")
+		if w.Code != http.StatusForbidden {
+			t.Errorf("Expected status 403, got %d: %s", w.Code, w.Body.String())
+		}
+		if handlerCalled {
+			t.Error("Expected handler NOT to be called after 403")
+		}
+	})
+}
+
+// TestAllowedPathsOnAuthFailed tests that OnAuthFailed receives an error
+// satisfying errors.Is(err, ErrAccessDenied) on authorization failure.
+func TestAllowedPathsOnAuthFailed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	restrictedCred := &Credential{
+		AccessKey:    "restricted-ak-001",
+		SecretKey:    "restricted-sk-secret-001",
+		Label:        "restricted-service",
+		Enabled:      true,
+		AllowedPaths: []string{"/api/v1/orders"},
+	}
+	store := NewMemoryStore([]*Credential{restrictedCred})
+	nonceStore := NewMemoryNonceStore()
+	defer nonceStore.Stop()
+	verifier := NewVerifier(store, nonceStore, nil)
+
+	var capturedErr error
+	opt := &MiddlewareOption{
+		OnAuthFailed: func(c *gin.Context, err error) {
+			capturedErr = err
+			c.JSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "message": err.Error()})
+		},
+	}
+
+	router := gin.New()
+	router.Use(AKSKAuthMiddleware(verifier, opt))
+	router.GET("/api/v1/payments", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	signer := NewSigner(restrictedCred.AccessKey, restrictedCred.SecretKey)
+	req, err := http.NewRequest("GET", "/api/v1/payments", nil)
+	if err != nil {
+		t.Fatalf("Failed to create request: %v", err)
+	}
+	if err := signer.Sign(req); err != nil {
+		t.Fatalf("Failed to sign request: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Errorf("Expected status 403, got %d: %s", w.Code, w.Body.String())
+	}
+	if !errors.Is(capturedErr, ErrAccessDenied) {
+		t.Errorf("Expected capturedErr to satisfy errors.Is(err, ErrAccessDenied), got %v", capturedErr)
 	}
 }
