@@ -513,6 +513,7 @@ func TestErrorToHTTPStatus(t *testing.T) {
 		{ErrNonceReused, http.StatusUnauthorized},
 		{ErrAKNotFound, http.StatusUnauthorized},
 		{ErrSignatureMismatch, http.StatusUnauthorized},
+		{ErrAccessDenied, http.StatusForbidden},
 		{errors.New("unknown error"), http.StatusInternalServerError},
 	}
 
