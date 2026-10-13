@@ -584,3 +584,35 @@ type bytesReaderCloser struct {
 func (b *bytesReaderCloser) Close() error {
 	return nil
 }
+
+// TestPathAllowed tests segment-aware path prefix matching for AllowedPaths.
+func TestPathAllowed(t *testing.T) {
+	tests := []struct {
+		name    string
+		allowed []string
+		path    string
+		want    bool
+	}{
+		{"nil allowed allows all", nil, "/api/v1/orders", true},
+		{"empty allowed allows all", []string{}, "/api/v1/anything", true},
+		{"exact match", []string{"/api/v1/orders"}, "/api/v1/orders", true},
+		{"sub-path match", []string{"/api/v1/orders"}, "/api/v1/orders/123", true},
+		{"segment boundary not matched", []string{"/api/v1/orders"}, "/api/v1/orders2", false},
+		{"sibling path not matched", []string{"/api/v1/orders"}, "/api/v1/payments", false},
+		{"trailing slash prefix matches descendants", []string{"/api/v1/"}, "/api/v1/payments", true},
+		{"prefix longer than path not matched", []string{"/api/v1/"}, "/api/v1", false},
+		{"empty entry ignored", []string{""}, "/api/v1/orders", false},
+		{"empty entry among valid ones", []string{"", "/api/v1/orders"}, "/api/v1/orders", true},
+		{"root prefix allows all", []string{"/"}, "/api/v1/orders", true},
+		{"second entry matches", []string{"/api/v1/payments", "/api/v1/orders"}, "/api/v1/orders/123", true},
+		{"whitespace entry ignored", []string{"  "}, "/api/v1/orders", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pathAllowed(tt.allowed, tt.path); got != tt.want {
+				t.Errorf("pathAllowed(%v, %q) = %v, want %v", tt.allowed, tt.path, got, tt.want)
+			}
+		})
+	}
+}
