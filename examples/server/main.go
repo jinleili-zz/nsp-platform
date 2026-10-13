@@ -61,12 +61,14 @@ func main() {
 			SecretKey: "test-sk-1234567890abcdef",
 			Label:     "test-client",
 			Enabled:   true,
+			// 不配置 AllowedPaths = 允许访问全部路径（向后兼容）
 		},
 		{
-			AccessKey: "demo-ak",
-			SecretKey: "demo-sk-abcdef1234567890",
-			Label:     "demo-client",
-			Enabled:   true,
+			AccessKey:    "demo-ak",
+			SecretKey:    "demo-sk-abcdef1234567890",
+			Label:        "demo-client",
+			Enabled:      true,
+			AllowedPaths: []string{"/hello", "/user"}, // 仅允许这些前缀，其余返回 403
 		},
 	})
 	nonceStore := auth.NewMemoryNonceStore()
