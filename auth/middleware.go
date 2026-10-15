@@ -28,6 +28,8 @@ type MiddlewareOption struct {
 // AKSKAuthMiddleware creates a Gin middleware for AK/SK authentication.
 // It uses the provided Verifier to validate requests and stores the
 // authenticated credential in both gin.Context and request context.
+// It then enforces the credential's AllowedPaths restriction (if any)
+// before the request proceeds.
 func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Check if authentication should be skipped
@@ -39,13 +41,14 @@ func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFu
 		// Verify the request
 		cred, err := verifier.Verify(c.Request)
 		if err != nil {
-			// Authentication failed
-			if opt != nil && opt.OnAuthFailed != nil {
-				opt.OnAuthFailed(c, err)
-			} else {
-				defaultAuthFailedHandler(c, err)
-			}
-			c.Abort()
+			handleAuthFailure(c, opt, err)
+			return
+		}
+
+		// Authorization: AllowedPaths restricts accessible path prefixes
+		// (empty means allow all, backward compatible).
+		if !pathAllowed(cred.AllowedPaths, c.Request.URL.Path) {
+			handleAuthFailure(c, opt, ErrAccessDenied)
 			return
 		}
 
@@ -59,6 +62,18 @@ func AKSKAuthMiddleware(verifier *Verifier, opt *MiddlewareOption) gin.HandlerFu
 
 		c.Next()
 	}
+}
+
+// handleAuthFailure invokes the custom or default failure handler and
+// aborts the request chain. It is shared by authentication and
+// authorization failures.
+func handleAuthFailure(c *gin.Context, opt *MiddlewareOption, err error) {
+	if opt != nil && opt.OnAuthFailed != nil {
+		opt.OnAuthFailed(c, err)
+	} else {
+		defaultAuthFailedHandler(c, err)
+	}
+	c.Abort()
 }
 
 // defaultAuthFailedHandler is the default handler for authentication failures.
@@ -142,4 +157,43 @@ func NewSkipperByPathPrefix(prefixes ...string) func(c *gin.Context) bool {
 		}
 		return false
 	}
+}
+
+// pathAllowed reports whether the request path is permitted by the
+// credential's allowed path prefixes.
+// An empty allowed list means all paths are permitted (backward compatible).
+// Empty entries (after trimming whitespace) are ignored.
+func pathAllowed(allowed []string, path string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, prefix := range allowed {
+		if matchPathPrefix(prefix, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchPathPrefix reports whether path falls under prefix using
+// segment-aware matching: prefix matches path itself, or a longer path
+// whose next character after prefix is "/". A prefix ending in "/"
+// matches all descendants. This prevents "/api/v1/orders" from
+// matching "/api/v1/orders2".
+func matchPathPrefix(prefix, path string) bool {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return false
+	}
+	if path == prefix {
+		return true
+	}
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	// path is longer than prefix; require a segment boundary.
+	if strings.HasSuffix(prefix, "/") {
+		return true
+	}
+	return path[len(prefix)] == '/'
 }

@@ -82,6 +82,10 @@ var (
 
 	// ErrBodyTooLarge is returned when the request body exceeds the maximum allowed size.
 	ErrBodyTooLarge = errors.New("request body exceeds maximum allowed size")
+
+	// ErrAccessDenied is returned when a valid credential is not allowed
+	// to access the requested path (AllowedPaths restriction).
+	ErrAccessDenied = errors.New("requested path is not allowed")
 )
 
 // Signer provides client-side request signing functionality.
@@ -460,6 +464,7 @@ func parseAndValidateTimestamp(timestampStr string, tolerance time.Duration) (ti
 // Returns:
 //   - 400 Bad Request: ErrMissingAuthHeader, ErrInvalidAuthFormat, ErrMissingTimestamp, ErrMissingNonce
 //   - 401 Unauthorized: ErrTimestampExpired, ErrNonceReused, ErrAKNotFound, ErrSignatureMismatch
+//   - 403 Forbidden: ErrAccessDenied
 //   - 500 Internal Server Error: all other errors
 func ErrorToHTTPStatus(err error) int {
 	switch {
@@ -474,6 +479,9 @@ func ErrorToHTTPStatus(err error) int {
 		errors.Is(err, ErrAKNotFound),
 		errors.Is(err, ErrSignatureMismatch):
 		return http.StatusUnauthorized
+
+	case errors.Is(err, ErrAccessDenied):
+		return http.StatusForbidden
 
 	default:
 		return http.StatusInternalServerError
