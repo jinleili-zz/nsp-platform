@@ -128,6 +128,48 @@ consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) er
 
 优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次 / 30min）`
 
+## 限流（Rate Limiting）
+
+对应 asynq [Rate Limiting wiki](https://github.com/hibiken/asynq/wiki/Rate-Limiting)。`ConsumerConfig` 暴露两个字段支持"任务处理限流"：
+
+- `IsFailure func(error) bool`：判断 handler 返回的 error 是否算"失败"。返回 `false` 时任务**仍会重试，但 `retried` 计数不递增**，因而不会因重试次数耗尽被归档（进死信）。限流是"暂时拒绝"，不应算失败、不应被丢弃。零值 `nil` 时使用 asynq 默认（所有 error 都算失败）。
+- `RetryDelayFunc asynq.RetryDelayFunc`：决定失败任务下次重试的延迟。零值 `nil` 时使用 asynq 默认的指数退避；可结合自定义 error 按需精确调度。
+
+推荐做法：自定义 `RateLimitError`，在 handler 取不到令牌时返回它，并通过 `IsFailure` 把它排除在"失败"之外、通过 `RetryDelayFunc` 提取 `RetryIn`：
+
+```go
+type RateLimitError struct{ RetryIn time.Duration }
+
+var limiter = rate.NewLimiter(rate.Limit(2), 3) // 2 events/sec, burst 3
+
+consumer := asynqbroker.NewConsumer(opt, asynqbroker.ConsumerConfig{
+    Concurrency: 4,
+    Queues:      map[string]int{"mail:high": 1},
+    // 限流 error 不算失败：避免任务因重试耗尽被归档
+    IsFailure: func(err error) bool { return !IsRateLimitError(err) },
+    // 按 RateLimitError.RetryIn 精确重试
+    RetryDelayFunc: func(n int, err error, t *asynq.Task) time.Duration {
+        var rle *RateLimitError
+        if errors.As(err, &rle) {
+            return rle.RetryIn
+        }
+        return asynq.DefaultRetryDelayFunc(n, err, t)
+    },
+})
+
+consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) error {
+    if !limiter.Allow() {
+        return &RateLimitError{RetryIn: 500 * time.Millisecond}
+    }
+    // 处理任务
+    return nil
+})
+```
+
+`IsFailure` / `RetryDelayFunc` 零值（`nil`）时不改变 asynq 默认行为，对不使用限流的程序完全无影响（`NewConsumer` 仅在非 `nil` 时透传给 asynq）。
+
+完整可运行示例（含"配置 vs 不配置 IsFailure"的对比演示）见 `examples/taskqueue-ratelimit-demo/`。
+
 ## Reply 约定
 
 `ReplySpec` 只描述“回复到哪里”，不描述“回复内容长什么样”。

@@ -19,6 +19,7 @@ type Store interface {
 	CreateTransaction(ctx context.Context, tx *Transaction) error
 	CreateTransactionWithSteps(ctx context.Context, tx *Transaction, steps []*Step) error
 	GetTransaction(ctx context.Context, id string) (*Transaction, error)
+	GetTransactionByExternalKey(ctx context.Context, externalKey string) (*Transaction, error)
 	UpdateTransactionStatus(ctx context.Context, id string, status TxStatus, lastError string) error
 	UpdateTransactionStep(ctx context.Context, id string, currentStep int) error
 
@@ -67,8 +68,8 @@ func (s *PostgresStore) CreateTransaction(ctx context.Context, tx *Transaction) 
 	}
 
 	query := `
-		INSERT INTO saga_transactions (id, status, payload, current_step, created_at, updated_at, timeout_at, retry_count, last_error)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO saga_transactions (id, status, payload, current_step, created_at, updated_at, timeout_at, retry_count, last_error, external_key, definition_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`
 	_, err = s.db.ExecContext(ctx, query,
 		tx.ID,
@@ -80,6 +81,8 @@ func (s *PostgresStore) CreateTransaction(ctx context.Context, tx *Transaction) 
 		tx.TimeoutAt,
 		tx.RetryCount,
 		tx.LastError,
+		nullString(tx.ExternalKey),
+		nullString(tx.DefinitionHash),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create transaction: %w", err)
@@ -103,8 +106,8 @@ func (s *PostgresStore) CreateTransactionWithSteps(ctx context.Context, tx *Tran
 	}
 
 	txQuery := `
-		INSERT INTO saga_transactions (id, status, payload, current_step, created_at, updated_at, timeout_at, retry_count, last_error)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO saga_transactions (id, status, payload, current_step, created_at, updated_at, timeout_at, retry_count, last_error, external_key, definition_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`
 	_, err = dbTx.ExecContext(ctx, txQuery,
 		tx.ID,
@@ -116,6 +119,8 @@ func (s *PostgresStore) CreateTransactionWithSteps(ctx context.Context, tx *Tran
 		tx.TimeoutAt,
 		tx.RetryCount,
 		tx.LastError,
+		nullString(tx.ExternalKey),
+		nullString(tx.DefinitionHash),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create transaction: %w", err)
@@ -186,6 +191,23 @@ func (s *PostgresStore) CreateTransactionWithSteps(ctx context.Context, tx *Tran
 	}
 
 	return nil
+}
+
+// GetTransactionByExternalKey retrieves a transaction by its idempotent submission key.
+// It returns (nil, nil) when no transaction carries the key.
+func (s *PostgresStore) GetTransactionByExternalKey(ctx context.Context, externalKey string) (*Transaction, error) {
+	query := `
+		SELECT id, status, payload, current_step, created_at, updated_at, finished_at, timeout_at, retry_count, last_error,
+		       COALESCE(external_key, ''), COALESCE(definition_hash, '')
+		FROM saga_transactions
+		WHERE external_key = $1
+	`
+	row := s.db.QueryRowContext(ctx, query, externalKey)
+	tx, err := s.scanTransactionWithKey(row)
+	if err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
 
 // GetTransaction retrieves a transaction by ID.
@@ -1054,4 +1076,50 @@ func (s *PostgresStore) UpdateTransactionStatusCAS(ctx context.Context, txID str
 // DB returns the underlying database connection for use in transactions.
 func (s *PostgresStore) DB() *sql.DB {
 	return s.db
+}
+
+// scanTransactionWithKey scans a transaction row including external key columns.
+func (s *PostgresStore) scanTransactionWithKey(row *sql.Row) (*Transaction, error) {
+	var tx Transaction
+	var payloadJSON []byte
+	var status string
+	var lastError, externalKey, definitionHash sql.NullString
+	err := row.Scan(
+		&tx.ID,
+		&status,
+		&payloadJSON,
+		&tx.CurrentStep,
+		&tx.CreatedAt,
+		&tx.UpdatedAt,
+		&tx.FinishedAt,
+		&tx.TimeoutAt,
+		&tx.RetryCount,
+		&lastError,
+		&externalKey,
+		&definitionHash,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get transaction by external key: %w", err)
+	}
+
+	tx.Status = TxStatus(status)
+	tx.LastError = lastError.String
+	tx.ExternalKey = externalKey.String
+	tx.DefinitionHash = definitionHash.String
+	if len(payloadJSON) > 0 {
+		if err := json.Unmarshal(payloadJSON, &tx.Payload); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
+		}
+	}
+	return &tx, nil
+}
+
+func nullString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }

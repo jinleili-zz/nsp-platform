@@ -145,6 +145,13 @@ type Transaction struct {
 	RetryCount int
 	// LastError stores the last error message.
 	LastError string
+	// ExternalKey is the optional idempotent submission key (SubmitOnce).
+	// Transactions with the same ExternalKey and same definition hash resolve
+	// to the original transaction ID instead of creating a duplicate.
+	ExternalKey string
+	// DefinitionHash is the SHA-256 of the canonical saga definition, used by
+	// SubmitOnce to detect same-key-different-definition conflicts.
+	DefinitionHash string
 }
 
 // PollTask represents a polling task for an async step.

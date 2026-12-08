@@ -5,7 +5,10 @@ package saga
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"github.com/jinleili-zz/nsp-platform/auth"
 	"github.com/jinleili-zz/nsp-platform/logger"
 	"github.com/jinleili-zz/nsp-platform/trace"
+	"github.com/lib/pq"
 )
 
 // Config holds configuration for the SAGA engine.
@@ -92,6 +96,9 @@ var (
 	ErrTransactionFailed = errors.New("transaction reached terminal failed state")
 	// ErrTransactionNotFound indicates the requested transaction does not exist.
 	ErrTransactionNotFound = errors.New("transaction not found")
+	// ErrSagaDefinitionConflict indicates an external key was reused with a
+	// different saga definition (SubmitOnce).
+	ErrSagaDefinitionConflict = errors.New("saga definition conflict for external key")
 	// ErrTransactionDisappeared indicates the submitted transaction can no longer be queried.
 	ErrTransactionDisappeared = errors.New("transaction disappeared during wait")
 
@@ -247,6 +254,40 @@ func (e *Engine) Stop() error {
 // Credential changes after Submit may still cause later execution-time signing failures.
 // Returns the generated transaction ID.
 func (e *Engine) Submit(ctx context.Context, def *SagaDefinition) (string, error) {
+	return e.submit(ctx, def, "")
+}
+
+// SubmitOnce submits a SAGA transaction definition idempotently under an
+// external key. Submitting the same key with the same definition returns the
+// original transaction ID; the same key with a different definition returns
+// ErrSagaDefinitionConflict. This closes the "Saga created but response lost"
+// window that would otherwise produce duplicate transactions on retry.
+func (e *Engine) SubmitOnce(ctx context.Context, externalKey string, def *SagaDefinition) (string, error) {
+	if externalKey == "" {
+		return "", fmt.Errorf("external key is required")
+	}
+	txID, err := e.submit(ctx, def, externalKey)
+	if err == nil {
+		return txID, nil
+	}
+	if !isUniqueViolation(err) {
+		return "", err
+	}
+	// Key already exists: same definition -> replay the original transaction ID.
+	existing, qerr := e.store.GetTransactionByExternalKey(ctx, externalKey)
+	if qerr != nil {
+		return "", fmt.Errorf("failed to load transaction for external key: %w", qerr)
+	}
+	if existing == nil {
+		return "", fmt.Errorf("external key conflict but transaction not found: %s", externalKey)
+	}
+	if existing.DefinitionHash != hashDefinition(def) {
+		return "", fmt.Errorf("%w: external_key=%s", ErrSagaDefinitionConflict, externalKey)
+	}
+	return existing.ID, nil
+}
+
+func (e *Engine) submit(ctx context.Context, def *SagaDefinition, externalKey string) (string, error) {
 	if def == nil {
 		return "", fmt.Errorf("saga definition is required")
 	}
@@ -292,6 +333,10 @@ func (e *Engine) Submit(ctx context.Context, def *SagaDefinition) (string, error
 		CurrentStep: 0,
 		CreatedAt:   now,
 		UpdatedAt:   now,
+	}
+	if externalKey != "" {
+		tx.ExternalKey = externalKey
+		tx.DefinitionHash = hashDefinition(def)
 	}
 
 	// Set timeout if specified
@@ -641,3 +686,29 @@ func (e *Engine) DB() *sql.DB {
 
 	txID, err := engine.Submit(ctx, def)
 */
+
+// hashDefinition computes a stable SHA-256 over the canonical saga definition
+// (name, timeout, payload and ordered steps), excluding the runtime ID.
+func hashDefinition(def *SagaDefinition) string {
+	canonical := struct {
+		Name       string         `json:"name"`
+		TimeoutSec int            `json:"timeout_sec"`
+		Payload    map[string]any `json:"payload"`
+		Steps      []Step         `json:"steps"`
+	}{
+		Name:       def.Name,
+		TimeoutSec: def.TimeoutSec,
+		Payload:    def.Payload,
+		Steps:      def.Steps,
+	}
+	data, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// isUniqueViolation reports whether err is a PostgreSQL unique-constraint
+// violation (SQLSTATE 23505).
+func isUniqueViolation(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "23505"
+}
