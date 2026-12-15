@@ -270,6 +270,12 @@ func (p *Poller) processPollTask(ctx context.Context, task *PollTask) {
 	p.scheduleNextPoll(txCtx, task, step)
 }
 
+// This reason also identifies an inconclusive poll on recovery. Keep the
+// persisted format compatible with earlier releases.
+func pollTimeoutReason(limit int) string {
+	return fmt.Sprintf("poll timeout: exceeded %d attempts", limit)
+}
+
 // Notify only after the durable result is visible. On an uncertain commit,
 // release the original claim if it still exists. The next pass checks status
 // before making any additional HTTP calls.
@@ -279,7 +285,7 @@ func (p *Poller) finishPoll(ctx context.Context, task *PollTask, step *Step, res
 		status = StepStatusSucceeded
 	}
 	if result == PollResultTimeout {
-		reason = fmt.Sprintf("poll timeout: exceeded %d attempts", step.PollMaxTimes)
+		reason = pollTimeoutReason(step.PollMaxTimes)
 	}
 	writeCtx, cancel := durableStoreContext(ctx)
 	defer cancel()

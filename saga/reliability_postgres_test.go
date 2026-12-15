@@ -512,3 +512,61 @@ func TestPollCompletionRacesStepTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryAfterLastPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		explicitFailure bool
+		want            StepStatus
+		wantUndo        int
+	}{
+		{"connection lost", false, StepStatusCompensated, 1},
+		{"explicit rejection", true, StepStatusFailed, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, tx, step := runtimeFixture(t, StepStatusPending)
+			execTestSQL(t, s.db, `UPDATE saga_steps SET poll_max_times=1, poll_failure_path='$.status', poll_failure_value='failed'`)
+			ctx := t.Context()
+			calls, undo := 0, 0
+			e := newExecutorWithResponder(s, func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/create":
+					calls++
+					return newJSONResponse(200, `{"code":0,"id":"accepted"}`), nil
+				case "/state":
+					if tc.explicitFailure {
+						return newJSONResponse(200, `{"code":0,"status":"failed"}`), nil
+					}
+					return nil, errors.New("connection lost")
+				case "/undo":
+					undo++
+					if key := r.Header.Get("X-Idempotency-Key"); key != step.ID+"-compensate" {
+						t.Errorf("compensation key %q", key)
+					}
+					return newJSONResponse(200, `{"code":0}`), nil
+				}
+				return nil, fmt.Errorf("unexpected URL %v", r.URL)
+			})
+			current, err := s.GetStep(ctx, step.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.ExecuteAsyncStep(ctx, tx, current, []*Step{current}); err != nil {
+				t.Fatal(err)
+			}
+			NewPoller(s, e, nil).processPollTask(ctx, claimOne(t, s))
+			// Simulate a restart between persisting the poll and handling its notification.
+			for range 2 {
+				NewCoordinator(s, e, NewPoller(s, e, nil), nil).driveTransaction(ctx, tx.ID)
+			}
+			end, err := s.GetTransaction(ctx, tx.ID)
+			if err != nil || end.Status != TxStatusFailed || end.LastError == "" {
+				t.Fatalf("transaction %+v: %v", end, err)
+			}
+			got, err := s.GetStep(ctx, step.ID)
+			if err != nil || got.Status != tc.want || calls != 1 || undo != tc.wantUndo || got.PollCount != 1 {
+				t.Fatalf("create=%d undo=%d step=%+v err=%v", calls, undo, got, err)
+			}
+		})
+	}
+}

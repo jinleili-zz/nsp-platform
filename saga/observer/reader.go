@@ -229,7 +229,7 @@ func (r *Reader) GetTransactionDetail(ctx context.Context, txID string) (*Transa
 
 	stepQuery := `
 		SELECT s.id, s.step_index, s.name, s.step_type, s.status, s.retry_count, s.poll_count, s.poll_max_times,
-		       s.started_at, s.finished_at, s.last_error, s.action_response,
+		       s.started_at, s.finished_at, s.last_error, s.action_response #>> '{}' AS action_response,
 		       p.step_id IS NOT NULL AS has_poll_task, p.next_poll_at, p.locked_by, p.locked_until
 		FROM saga_steps s
 		LEFT JOIN saga_poll_tasks p ON p.step_id = s.id

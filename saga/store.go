@@ -390,7 +390,7 @@ func (s *PostgresStore) CreateSteps(ctx context.Context, steps []*Step) error {
 func (s *PostgresStore) GetSteps(ctx context.Context, txID string) ([]*Step, error) {
 	query := `
 		SELECT id, transaction_id, step_index, name, step_type, status,
-			action_method, action_url, action_payload, action_response,
+			action_method, action_url, action_payload, action_response #>> '{}' AS action_response,
 			compensate_method, compensate_url, compensate_payload,
 			poll_url, poll_method, poll_interval_sec, poll_max_times, poll_count,
 			poll_success_path, poll_success_value, poll_failure_path, poll_failure_value,
@@ -426,7 +426,7 @@ func (s *PostgresStore) GetSteps(ctx context.Context, txID string) ([]*Step, err
 func (s *PostgresStore) GetStep(ctx context.Context, stepID string) (*Step, error) {
 	query := `
 		SELECT id, transaction_id, step_index, name, step_type, status,
-			action_method, action_url, action_payload, action_response,
+			action_method, action_url, action_payload, action_response #>> '{}' AS action_response,
 			compensate_method, compensate_url, compensate_payload,
 			poll_url, poll_method, poll_interval_sec, poll_max_times, poll_count,
 			poll_success_path, poll_success_value, poll_failure_path, poll_failure_value,
@@ -625,30 +625,20 @@ func (s *PostgresStore) UpdateStepStatus(ctx context.Context, stepID string, sta
 
 // UpdateStepResponse updates the action response of a step.
 func (s *PostgresStore) UpdateStepResponse(ctx context.Context, stepID string, response map[string]any) error {
-	responseJSON, err := json.Marshal(response)
-	if err != nil {
-		return fmt.Errorf("failed to marshal response: %w", err)
-	}
-
-	query := `
-		UPDATE saga_steps
-		SET action_response = $2
-		WHERE id = $1
-	`
-	result, err := s.driveExec(ctx, query, stepID, responseJSON)
-	if err != nil {
-		return fmt.Errorf("failed to update step response: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rowsAffected == 0 {
-		return fmt.Errorf("step not found: %s", stepID)
-	}
-
-	return nil
+	return writeResponse(response, func(body any) error {
+		result, err := s.driveExec(ctx, `UPDATE saga_steps SET action_response=$2 WHERE id=$1`, stepID, body)
+		if err != nil {
+			return fmt.Errorf("failed to update step response: %w", err)
+		}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to get rows affected: %w", err)
+		}
+		if rowsAffected == 0 {
+			return fmt.Errorf("step not found: %s", stepID)
+		}
+		return nil
+	})
 }
 
 // IncrementStepRetry increments the retry count of a step.

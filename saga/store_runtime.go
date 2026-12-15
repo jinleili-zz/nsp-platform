@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // The public Store is also implemented by applications. Keep the stronger
@@ -112,36 +114,56 @@ func (s *PostgresStore) driveExec(ctx context.Context, query string, args ...any
 	return
 }
 
-func (s *PostgresStore) recordActionResult(ctx context.Context, id string, response map[string]any) error {
+// Responses are always objects. JSONB rejects valid JSON containing U+0000
+// or numbers outside PostgreSQL's numeric range. In those cases only, retry
+// the local transaction with the serialized object as a JSON string. The
+// root #>> '{}' projection returns the object text for either representation.
+func writeResponse(response map[string]any, save func(any) error) error {
+	if response == nil {
+		return save(nil)
+	}
 	body, err := json.Marshal(response)
 	if err != nil {
 		return err
 	}
-	return oneRow(s.driveExec(ctx, `UPDATE saga_steps SET action_response=$2 WHERE id=$1 AND status='running'`, id, body))
+	err = save(body)
+	var pg *pq.Error
+	if !errors.As(err, &pg) || (pg.Code != "22P05" && pg.Code != "22003") {
+		return err
+	}
+	quoted, err := json.Marshal(string(body))
+	if err != nil {
+		return err
+	}
+	return save(quoted)
+}
+
+func (s *PostgresStore) recordActionResult(ctx context.Context, id string, response map[string]any) error {
+	return writeResponse(response, func(body any) error {
+		return oneRow(s.driveExec(ctx, `UPDATE saga_steps SET action_response=$2 WHERE id=$1 AND status='running'`, id, body))
+	})
 }
 
 func (s *PostgresStore) completeAction(ctx context.Context, step *Step, response map[string]any, task *PollTask) error {
-	body, err := json.Marshal(response)
-	if err != nil {
-		return err
-	}
-	return s.withDrive(ctx, func(tx *sql.Tx) error {
-		status := StepStatusSucceeded
-		var next *time.Time
-		if task != nil {
-			status = StepStatusPolling
-			next = &task.NextPollAt
-		}
-		if err := oneRow(tx.ExecContext(ctx, `UPDATE saga_steps SET action_response=$2,status=$3,
+	return writeResponse(response, func(body any) error {
+		return s.withDrive(ctx, func(tx *sql.Tx) error {
+			status := StepStatusSucceeded
+			var next *time.Time
+			if task != nil {
+				status = StepStatusPolling
+				next = &task.NextPollAt
+			}
+			if err := oneRow(tx.ExecContext(ctx, `UPDATE saga_steps SET action_response=$2,status=$3,
  last_error='',next_poll_at=$4,finished_at=CASE WHEN $3::varchar='succeeded' THEN NOW() END
  WHERE id=$1 AND status='running'`, step.ID, body, status, next)); err != nil {
-			return err
-		}
-		if task == nil {
-			return nil
-		}
-		return oneRow(tx.ExecContext(ctx, `INSERT INTO saga_poll_tasks(step_id,transaction_id,next_poll_at)
+				return err
+			}
+			if task == nil {
+				return nil
+			}
+			return oneRow(tx.ExecContext(ctx, `INSERT INTO saga_poll_tasks(step_id,transaction_id,next_poll_at)
  VALUES($1,$2,$3) ON CONFLICT(step_id) DO UPDATE SET next_poll_at=$3,locked_by=NULL,locked_until=NULL`, step.ID, task.TransactionID, next))
+		})
 	})
 }
 
@@ -169,32 +191,26 @@ func lockPolling(ctx context.Context, tx *sql.Tx, task *PollTask) error {
 }
 
 func (s *PostgresStore) completePoll(ctx context.Context, task *PollTask, status StepStatus, reason string, response map[string]any, count int) error {
-	var body any
-	if response != nil {
-		b, err := json.Marshal(response)
+	return writeResponse(response, func(body any) error {
+		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		body = b
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = lockPolling(ctx, tx, task); err != nil {
-		return err
-	}
-	if err = oneRow(tx.ExecContext(ctx, `UPDATE saga_steps SET action_response=COALESCE($2::jsonb,action_response),
+		defer tx.Rollback()
+		if err = lockPolling(ctx, tx, task); err != nil {
+			return err
+		}
+		if err = oneRow(tx.ExecContext(ctx, `UPDATE saga_steps SET action_response=COALESCE($2::jsonb,action_response),
  status=$3,last_error=$4,finished_at=NOW(),poll_count=$5,next_poll_at=NULL
  WHERE id=$1 AND status='polling' AND transaction_id=$6`, task.StepID, body, status, reason, count, task.TransactionID)); err != nil {
-		return err
-	}
-	if err = oneRow(tx.ExecContext(ctx, `DELETE FROM saga_poll_tasks WHERE step_id=$1`+pollClaim,
-		task.StepID, task.ID, task.LockedBy, task.LockedUntil)); err != nil {
-		return err
-	}
-	return tx.Commit()
+			return err
+		}
+		if err = oneRow(tx.ExecContext(ctx, `DELETE FROM saga_poll_tasks WHERE step_id=$1`+pollClaim,
+			task.StepID, task.ID, task.LockedBy, task.LockedUntil)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 func (s *PostgresStore) timeoutPolling(ctx context.Context, id, stepID string) error {

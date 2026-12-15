@@ -640,7 +640,9 @@ func TestIntegration_AsyncPollTimeout(t *testing.T) {
 	if st.Status != "failed" {
 		t.Fatalf("TC-08 FAIL: expected failed, got %s", st.Status)
 	}
-	t.Logf("TC-08 PASS: txID=%s status=%s compensateCalled=%d", txID, st.Status, atomic.LoadInt32(&compensateCalled))
+	if got := atomic.LoadInt32(&compensateCalled); got != 1 {
+		t.Fatalf("expected one rollback after poll timeout, got %d", got)
+	}
 }
 
 // ---------------------------------------------------------------------------

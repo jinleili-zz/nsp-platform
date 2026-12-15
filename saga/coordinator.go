@@ -740,6 +740,22 @@ func (c *Coordinator) triggerCompensation(ctx context.Context, tx *Transaction, 
 	}
 }
 
+func needsCompensation(step *Step) bool {
+	switch step.Status {
+	case StepStatusSucceeded, StepStatusPolling, StepStatusCompensating:
+		return true
+	case StepStatusRunning:
+		return step.ActionResponse != nil
+	case StepStatusFailed:
+		// The action was accepted, but exhausting the query budget tells
+		// us nothing about its outcome. Explicit failure and failed undo
+		// have different persisted reasons and must not be retried here.
+		return step.Type == StepTypeAsync && step.ActionResponse != nil &&
+			step.PollMaxTimes > 0 && step.LastError == pollTimeoutReason(step.PollMaxTimes)
+	}
+	return false
+}
+
 // executeCompensation executes compensation for all compensatable steps in reverse order.
 func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, steps []*Step) {
 	// Capture the trigger reason persisted by triggerCompensation: it is the root
@@ -755,7 +771,7 @@ func (c *Coordinator) executeCompensation(ctx context.Context, tx *Transaction, 
 	var toCompensate []*Step
 	for i := len(steps) - 1; i >= 0; i-- {
 		step := steps[i]
-		if step.Status == StepStatusSucceeded || step.Status == StepStatusPolling || step.Status == StepStatusCompensating || (step.Status == StepStatusRunning && step.ActionResponse != nil) {
+		if needsCompensation(step) {
 			toCompensate = append(toCompensate, step)
 		}
 	}
