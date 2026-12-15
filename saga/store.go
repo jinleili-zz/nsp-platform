@@ -5,10 +5,12 @@ package saga
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lib/pq"
 )
@@ -931,6 +933,11 @@ func (s *PostgresStore) ListTimedOutTransactions(ctx context.Context, instanceID
 // AcquirePollTasks acquires poll tasks using FOR UPDATE SKIP LOCKED for distributed safety.
 // It locks the tasks and returns them for processing.
 func (s *PostgresStore) AcquirePollTasks(ctx context.Context, instanceID string, batchSize int) ([]*PollTask, error) {
+	// Preserve readable names when possible. A simple prefix would make
+	// different long hostnames indistinguishable in the 64-character column.
+	if utf8.RuneCountInString(instanceID) > 64 {
+		instanceID = fmt.Sprintf("%x", sha256.Sum256([]byte(instanceID)))
+	}
 	rows, err := s.db.QueryContext(ctx, `WITH due AS (
  SELECT id FROM saga_poll_tasks WHERE next_poll_at<=NOW()
  AND (locked_until IS NULL OR locked_until<=NOW()) ORDER BY next_poll_at,id
@@ -1013,18 +1020,14 @@ func (s *PostgresStore) ReleaseTransaction(ctx context.Context, txID string, ins
 // concurrent overwrites by multiple instances.
 // Returns (true, nil) when the update is successful.
 func (s *PostgresStore) UpdateTransactionStatusCAS(ctx context.Context, txID string, expectedStatus TxStatus, newStatus TxStatus, lastError string) (bool, error) {
-	var finishedAt interface{}
-	if newStatus == TxStatusSucceeded || newStatus == TxStatusFailed {
-		now := time.Now()
-		finishedAt = now
-	}
-
 	query := `
 		UPDATE saga_transactions
-		SET status = $3, last_error = $4, updated_at = NOW(), finished_at = $5
+		SET status = $3, last_error = $4, updated_at = clock_timestamp(),
+		    finished_at = CASE WHEN $3::varchar IN ('succeeded','failed') THEN clock_timestamp() END
 		WHERE id = $1 AND status = $2
+		  AND ($3::varchar <> 'succeeded' OR timeout_at IS NULL OR timeout_at > clock_timestamp())
 	`
-	result, err := s.driveExec(ctx, query, txID, string(expectedStatus), string(newStatus), lastError, finishedAt)
+	result, err := s.driveExec(ctx, query, txID, string(expectedStatus), string(newStatus), lastError)
 	if err != nil {
 		return false, fmt.Errorf("failed to CAS update transaction status: %w", err)
 	}

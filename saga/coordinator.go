@@ -449,7 +449,17 @@ func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, step
 			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 			return true
 		}
-		ok, err := c.store.UpdateTransactionStatusCAS(ctx, tx.ID, TxStatusRunning, TxStatusSucceeded, "")
+		execCtx, cancel := withTransactionExecutionContext(ctx, tx)
+		defer cancel()
+		writeCtx, stop := context.WithTimeout(execCtx, sagaStoreWriteTimeout)
+		defer stop()
+		ok, err := c.store.UpdateTransactionStatusCAS(writeCtx, tx.ID, TxStatusRunning, TxStatusSucceeded, "")
+		if !ok && ctx.Err() == nil && (transactionTimedOut(tx) || transactionExecutionTimedOut(execCtx)) {
+			// A cancelled commit may have succeeded. Only running can switch
+			// to compensating, then reload the persisted outcome in the loop.
+			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
+			return true
+		}
 		if err != nil {
 			c.log.ErrorContext(ctx, "failed to mark transaction as succeeded",
 				appendTransactionLogFields([]any{

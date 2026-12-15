@@ -53,9 +53,11 @@ func (s *PostgresStore) runnableIDs(ctx context.Context, limit int, expiredOnly 
 }
 
 func (s *PostgresStore) renew(ctx context.Context, id, owner string, d time.Duration) (bool, error) {
-	r, err := s.db.ExecContext(ctx, `UPDATE saga_transactions
- SET locked_until=clock_timestamp()+$3*interval '1 microsecond'
- WHERE id=$1 AND locked_by=$2 AND locked_until>clock_timestamp()`, id, owner, d.Microseconds())
+	r, err := s.db.ExecContext(ctx, `WITH held AS (
+ SELECT id, locked_by, locked_until FROM saga_transactions WHERE id=$1 FOR UPDATE
+ )
+ UPDATE saga_transactions t SET locked_until=clock_timestamp()+$3*interval '1 microsecond'
+ FROM held WHERE t.id=held.id AND held.locked_by=$2 AND held.locked_until>clock_timestamp()`, id, owner, d.Microseconds())
 	if err != nil {
 		return false, err
 	}
@@ -87,8 +89,12 @@ func (s *PostgresStore) withDrive(ctx context.Context, fn func(*sql.Tx) error) e
 	defer tx.Rollback()
 	if l, ok := ctx.Value(driveKey{}).(driveLease); ok {
 		var valid bool
-		err = tx.QueryRowContext(ctx, `SELECT COALESCE(locked_by=$2 AND locked_until>clock_timestamp(),false)
- FROM saga_transactions WHERE id=$1 FOR UPDATE`, l.id, l.owner).Scan(&valid)
+		// A locking SELECT can evaluate its projection before waiting. Read
+		// the clock only after the locking CTE has returned the row.
+		err = tx.QueryRowContext(ctx, `WITH held AS (
+ SELECT locked_by, locked_until FROM saga_transactions WHERE id=$1 FOR UPDATE
+ )
+ SELECT COALESCE(locked_by=$2 AND locked_until>clock_timestamp(),false) FROM held`, l.id, l.owner).Scan(&valid)
 		if err != nil {
 			return err
 		}

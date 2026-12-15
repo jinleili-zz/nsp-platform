@@ -94,7 +94,10 @@ func TestAuditLateSuccess(t *testing.T) {
  CREATE FUNCTION slow_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.55); RETURN NEW; END $$;
  CREATE TRIGGER slow_success BEFORE UPDATE OF status ON saga_transactions FOR EACH ROW WHEN (NEW.status='succeeded') EXECUTE FUNCTION slow_success()`)
 	ctx := t.Context()
-	c := NewCoordinator(s, nil, nil, nil)
+	e := newExecutorWithResponder(s, func(*http.Request) (*http.Response, error) {
+		return newJSONResponse(200, `{"code":0}`), nil
+	})
+	c := NewCoordinator(s, e, nil, nil)
 	c.driveTransaction(ctx, tx.ID)
 	end, _ := s.GetTransaction(ctx, tx.ID)
 	t.Logf("status=%s elapsedAfterDeadline=%s", end.Status, time.Since(*end.TimeoutAt))
