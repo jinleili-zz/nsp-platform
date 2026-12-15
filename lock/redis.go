@@ -482,7 +482,10 @@ func (l *redisLock) Release(ctx context.Context) error {
 		err = ErrLockExpired
 	}
 	if err == nil || errors.Is(err, ErrLockExpired) {
+		// The reply is definitive. A racing cancellation must not turn a
+		// completed cycle into an instruction to retry this release.
 		l.finishCycle(ls)
+		return err
 	}
 	return checkedResult(ctx, err)
 }

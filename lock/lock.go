@@ -69,7 +69,8 @@ type Lock interface {
 	//
 	// Only the holder (identified by its token) can release the lock,
 	// preventing accidental deletion by another node.
-	// Returns ErrLockExpired when the lock has already expired.
+	// Confirmed success or ErrLockExpired takes precedence over concurrent
+	// cancellation. Retry with a fresh context if the outcome is unknown.
 	Release(ctx context.Context) error
 
 	// Renew resets the lock TTL back to its initial value.

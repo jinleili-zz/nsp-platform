@@ -337,3 +337,49 @@ func TestAcquireReportsFinalRetryOutcome(t *testing.T) {
 		}
 	}
 }
+
+type cancelOnUnlock struct {
+	fakeMutex
+	cancel context.CancelFunc
+}
+
+func (m *cancelOnUnlock) UnlockContext(ctx context.Context) (bool, error) {
+	m.cancel()
+	return m.fakeMutex.UnlockContext(ctx)
+}
+
+func TestReleaseResultDuringCancellation(t *testing.T) {
+	_, c := getMiniRedis(t)
+	for _, tc := range []struct {
+		name        string
+		ok          bool
+		reply, want error
+	}{
+		{"confirmed", true, nil, nil},
+		{"expired", false, redsync.ErrLockAlreadyExpired, ErrLockExpired},
+		{"unconfirmed", false, errors.New("connection lost"), context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			l := c.New(tc.name).(*redisLock)
+			m := &cancelOnUnlock{fakeMutex: fakeMutex{unlockOK: tc.ok, unlockErr: tc.reply}, cancel: cancel}
+			ls := l.adopt(m)
+			if err := l.Release(ctx); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if tc.want == context.Canceled {
+				if l.currentLease() != ls {
+					t.Fatal("lost unconfirmed lease")
+				}
+				m.unlockOK, m.unlockErr = true, nil
+				if err := l.Release(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if l.currentLease() != nil {
+				t.Fatal("confirmed release retained the lease")
+			}
+		})
+	}
+}
