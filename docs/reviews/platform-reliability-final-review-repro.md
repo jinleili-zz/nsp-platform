@@ -2,7 +2,7 @@
 
 配合[独立评审报告](platform-reliability-final-review.md)使用。用例针对本次工作区，依赖分支上的测试辅助函数，不能直接在旧版 `main` 运行。用例只通过 Go overlay 注入，不会加入常规测试集。
 
-在仓库根目录运行下方命令，提前通过环境变量 `TEST_DSN` 指定允许创建临时 schema 的测试 PostgreSQL。每个数据库用例使用独立 schema。HTTP 使用本机临时测试服务，Redis 使用 miniredis。用例会故意制造写入失败、锁等待和服务错误。在被审版本上命令应以非零状态结束，按测试名检查日志。
+在仓库根目录运行下方命令，提前通过环境变量 `TEST_DSN` 指定允许创建临时 schema 的测试 PostgreSQL。每个数据库用例使用独立 schema。HTTP 使用本机临时测试服务，Redis 使用 miniredis。用例会故意制造写入失败、锁等待和服务错误。在评审基线 `80846b5` 上命令应以非零状态结束。在修复版本上应通过，按测试名检查日志。
 
 - `TestAuditEngine` 通过公开引擎入口复现两个 P1。其余 Saga 用例用更少的参与者验证原因和时序。
 - `TestAuditCanceledReleaseLosesCycle` 中再次获取用于检查本地状态。已开始下一轮后禁止调用上一轮遗留的释放函数。
