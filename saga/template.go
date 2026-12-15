@@ -221,6 +221,8 @@ func valueToString(value any) (string, error) {
 	switch v := value.(type) {
 	case string:
 		return v, nil
+	case json.Number:
+		return jsonValueToString(v)
 	case float64:
 		// Check if it's an integer
 		if v == float64(int64(v)) {

@@ -1,8 +1,10 @@
 # SAGA 模块多副本并发安全改造方案
 
+> 本文是早期设计记录。现行实现见 [Saga 模块说明](saga.md)。协调器周期发现候选事务，由 worker 领取并续租。轮询终态与任务删除在一个 PostgreSQL 事务内完成。下文示例不用于部署。
+
 ## 1. 背景与问题
 
-当前 SAGA 模块（nsp-common/pkg/saga/）部署为单副本时工作正常，但当 TOP-NSP 水平扩展为多副本时，Coordinator
+当前 SAGA 模块（github.com/jinleili-zz/nsp-platform/saga）部署为单副本时工作正常，但当 TOP-NSP 水平扩展为多副本时，Coordinator
 层存在事务被多副本重复驱动的风险。
 
 ### 1.1 现状：哪些是安全的

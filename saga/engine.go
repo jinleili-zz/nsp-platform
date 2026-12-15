@@ -284,6 +284,7 @@ func (e *Engine) SubmitOnce(ctx context.Context, externalKey string, def *SagaDe
 	if existing.DefinitionHash != hashDefinition(def) {
 		return "", fmt.Errorf("%w: external_key=%s", ErrSagaDefinitionConflict, externalKey)
 	}
+	def.ID = existing.ID
 	return existing.ID, nil
 }
 
@@ -310,7 +311,6 @@ func (e *Engine) submit(ctx context.Context, def *SagaDefinition, externalKey st
 
 	// Generate transaction ID
 	txID := uuid.New().String()
-	def.ID = txID
 
 	// Deep copy payload to avoid modifying caller's map
 	payload := make(map[string]any, len(def.Payload)+2)
@@ -380,6 +380,7 @@ func (e *Engine) submit(ctx context.Context, def *SagaDefinition, externalKey st
 		return "", fmt.Errorf("failed to create transaction: %w", err)
 	}
 
+	def.ID = txID
 	// Submit to coordinator for execution
 	e.coordinator.Submit(txID)
 

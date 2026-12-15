@@ -96,7 +96,6 @@ COMMENT ON COLUMN saga_steps.action_response IS '正向操作响应体';
 COMMENT ON COLUMN saga_steps.compensate_method IS '补偿操作 HTTP 方法';
 COMMENT ON COLUMN saga_steps.compensate_url IS '补偿操作 URL';
 COMMENT ON COLUMN saga_steps.compensate_payload IS '补偿操作请求体';
-COMMENT ON COLUMN saga_steps.auth_ak IS 'AK 标识；非空时通过 CredentialStore 解析 SK 并执行 NSP-HMAC-SHA256 签名';
 COMMENT ON COLUMN saga_steps.poll_url IS '轮询 URL（async 步骤使用）';
 COMMENT ON COLUMN saga_steps.poll_method IS '轮询 HTTP 方法，默认 GET';
 COMMENT ON COLUMN saga_steps.poll_interval_sec IS '轮询间隔秒数';
@@ -147,7 +146,7 @@ ALTER TABLE saga_transactions
     ADD COLUMN IF NOT EXISTS locked_by    VARCHAR(128),
     ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
 
-COMMENT ON COLUMN saga_transactions.locked_by IS '持有锁的实例 ID (hostname-pid)';
+COMMENT ON COLUMN saga_transactions.locked_by IS '协调器持有者，包含实例标识与本次领取的 UUID';
 COMMENT ON COLUMN saga_transactions.locked_until IS '锁过期时间，超过此时间其他副本可抢占';
 
 CREATE INDEX IF NOT EXISTS idx_saga_tx_lock ON saga_transactions(locked_until)
@@ -155,6 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_saga_tx_lock ON saga_transactions(locked_until)
 
 ALTER TABLE saga_steps
     ADD COLUMN IF NOT EXISTS auth_ak TEXT NOT NULL DEFAULT '';
+COMMENT ON COLUMN saga_steps.auth_ak IS 'AK 标识；非空时通过 CredentialStore 解析 SK 并执行 NSP-HMAC-SHA256 签名';
 
 -- ============================================================================
 -- 幂等提交（SubmitOnce）：外部提交键与定义哈希

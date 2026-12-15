@@ -5,13 +5,11 @@ package saga
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,45 +17,6 @@ import (
 
 	_ "github.com/lib/pq"
 )
-
-// Test DSN from environment variable
-func getTestDSN() string {
-	dsn := os.Getenv("TEST_DSN")
-	if dsn == "" {
-		dsn = "postgres://postgres:postgres@localhost:5432/saga_test?sslmode=disable"
-	}
-	return dsn
-}
-
-// setupTestDB creates a test database connection and cleans up tables
-func setupTestDB(t *testing.T) *sql.DB {
-	dsn := getTestDSN()
-	db, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Skipf("Failed to connect to test database: %v", err)
-	}
-
-	if err := db.Ping(); err != nil {
-		t.Skipf("Failed to ping test database: %v", err)
-	}
-
-	// Clean up tables
-	cleanupTables(t, db)
-
-	return db
-}
-
-// cleanupTables removes all test data
-func cleanupTables(t *testing.T, db *sql.DB) {
-	tables := []string{"saga_poll_tasks", "saga_steps", "saga_transactions"}
-	for _, table := range tables {
-		_, err := db.Exec(fmt.Sprintf("DELETE FROM %s", table))
-		if err != nil {
-			// Table might not exist, ignore
-			t.Logf("Warning: could not clean table %s: %v", table, err)
-		}
-	}
-}
 
 func writeSuccessEnvelope(t *testing.T, w http.ResponseWriter, payload map[string]any) {
 	t.Helper()
@@ -383,7 +342,7 @@ func TestFullSyncTransaction(t *testing.T) {
 
 	// Create engine
 	engine, err := NewEngine(&Config{
-		DSN:              getTestDSN(),
+		DSN:              getTestDSN(t),
 		WorkerCount:      2,
 		PollScanInterval: 100 * time.Millisecond,
 		HTTPTimeout:      5 * time.Second,
@@ -470,7 +429,7 @@ func TestSyncStepFailureCompensation(t *testing.T) {
 	defer server.Close()
 
 	engine, err := NewEngine(&Config{
-		DSN:              getTestDSN(),
+		DSN:              getTestDSN(t),
 		WorkerCount:      2,
 		PollScanInterval: 100 * time.Millisecond,
 		HTTPTimeout:      5 * time.Second,
@@ -557,7 +516,7 @@ func TestAsyncStepPollingSuccess(t *testing.T) {
 	defer server.Close()
 
 	engine, err := NewEngine(&Config{
-		DSN:              getTestDSN(),
+		DSN:              getTestDSN(t),
 		WorkerCount:      2,
 		PollScanInterval: 100 * time.Millisecond,
 		HTTPTimeout:      5 * time.Second,
@@ -642,7 +601,7 @@ func TestAsyncStepPollingFailure(t *testing.T) {
 	defer server.Close()
 
 	engine, err := NewEngine(&Config{
-		DSN:              getTestDSN(),
+		DSN:              getTestDSN(t),
 		WorkerCount:      2,
 		PollScanInterval: 100 * time.Millisecond,
 		HTTPTimeout:      5 * time.Second,
@@ -719,7 +678,7 @@ func TestStepRetry(t *testing.T) {
 	defer server.Close()
 
 	engine, err := NewEngine(&Config{
-		DSN:              getTestDSN(),
+		DSN:              getTestDSN(t),
 		WorkerCount:      2,
 		PollScanInterval: 100 * time.Millisecond,
 		HTTPTimeout:      5 * time.Second,

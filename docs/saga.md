@@ -213,10 +213,10 @@ sagactl [--dsn <dsn>] <list|failed|show|watch> [flags]
 示例：
 
 ```bash
-go run ./cmd/sagactl --dsn "postgres://user:pass@localhost:5432/nsp?sslmode=disable" list --status compensating
-go run ./cmd/sagactl --dsn "postgres://user:pass@localhost:5432/nsp?sslmode=disable" failed
-go run ./cmd/sagactl --dsn "postgres://user:pass@localhost:5432/nsp?sslmode=disable" show <tx-id>
-go run ./cmd/sagactl --dsn "postgres://user:pass@localhost:5432/nsp?sslmode=disable" watch --interval 1s <tx-id>
+go run ./cmd/sagactl --dsn "$SAGA_OBSERVER_DSN" list --status compensating
+go run ./cmd/sagactl --dsn "$SAGA_OBSERVER_DSN" failed
+go run ./cmd/sagactl --dsn "$SAGA_OBSERVER_DSN" show <tx-id>
+go run ./cmd/sagactl --dsn "$SAGA_OBSERVER_DSN" watch --interval 1s <tx-id>
 go run ./cmd/sagactl show -h
 ```
 
@@ -228,6 +228,7 @@ package main
 import (
     "context"
     "log"
+    "os"
     "time"
 
     _ "github.com/lib/pq"
@@ -239,7 +240,7 @@ func main() {
 
     // 创建引擎
     engine, err := saga.NewEngine(&saga.Config{
-        DSN:         "postgres://user:pass@localhost:5432/nsp?sslmode=disable",
+        DSN:         os.Getenv("SAGA_EXAMPLE_DSN"),
         WorkerCount: 4,
         HTTPTimeout: 30 * time.Second,
     })
@@ -266,7 +267,7 @@ customClient := &http.Client{
 }
 
 engine, err := saga.NewEngine(&saga.Config{
-    DSN:        "postgres://user:pass@localhost:5432/nsp?sslmode=disable",
+    DSN:        os.Getenv("SAGA_EXAMPLE_DSN"),
     HTTPClient: customClient,
 })
 ```
@@ -438,7 +439,15 @@ func submitAndWait(engine *saga.Engine, ctx context.Context, def *saga.SagaDefin
 - 当 `SubmitAndWait` 因上下文取消、查询基础设施错误或 `ErrTransactionDisappeared` 返回错误时，`status` 只保证是“最后一次已知状态”，可能为 `nil`；调用方在读取 `status.Status` 前应先判空。
 - `SubmitAndWait` 可被多个 goroutine 并发安全调用。
 - `SubmitAndWait` 依赖至少一个连接同一存储的运行中 engine 实例推进事务，不要求必须由当前实例执行。
-- 当前实现下，如果事务已持久化但未被执行者接手，事务可能长时间停留在 `pending`；`timeoutScanner` 主要负责兜底处理未被活跃执行者接手、或实例崩溃后遗留的超时事务。
+- 引擎启动时和每个 `CoordScanInterval`（默认 5 秒）发现未持锁或租约过期的非终态事务。每轮最多发现 100 条，受本地队列剩余容量限制。入队失败仍返回已持久化的 ID，后续扫描会再次调度。超时扫描只负责调度，已经进入补偿的事务保留原始失败原因。
+- PostgreSQL 在 worker 开始处理时才领取事务。默认租约为 5 分钟，每隔租期的三分之一续租。事务表的 `locked_by` 为实例标识前 90 个字符加斜线和本次领取的 UUID。写入事务和步骤前检查归属和有效期，失去租约后停止推进。停机时独立尝试释放租约，最多等待 5 秒。
+- 正向请求成功后，同步步骤将响应和成功状态一起提交，异步步骤将响应、`polling` 和轮询任务一起提交。写入失败先重试本地保存，仍失败则尽量保留响应。恢复时已记录响应的 `running` 步骤只补写本地状态，超时后可补偿。没有结果记录且事务尚未超时时，使用原步骤 ID 作为 `X-Idempotency-Key` 重发。下游须对该键去重并返回原结果。远端成功后若数据库持续不可写且已超过事务期限，需人工核对未确认的副作用。
+- 恢复时按连续成功的步骤补写落后的 `CurrentStep`。异步通知只唤醒当前步骤复查。等待期间默认每秒读取一次步骤，单次读取最多 2 秒且受事务期限约束。读失败后按 2、4、8、16、30 秒退避。步骤等待上限默认 10 分钟，届时先复查持久化状态。事务超时可中断复查和退避，停机取消等待不会触发补偿。
+- PostgreSQL 轮询器按任务 ID、持有者和本次领取的到期时间校验租约。轮询成功、明确失败或次数耗尽时，一次提交步骤结果、完成时间、计数和轮询任务的物理删除，提交成功后才通知。`PollMaxTimes` 包含本次尝试和请求错误，最后一次仍可成功。持久化失败时可能重复查询下游，轮询接口应允许重复调用。
+- 单次轮询租约为 2 分钟，不续期。建议将轮询 HTTP 超时设为小于 2 分钟并为提交预留时间，默认 HTTP 超时 30 秒。使用自定义 HTTPClient 时请在客户端设置超时。事务进入补偿后，迟到的轮询结果不会覆盖此前保存的响应，也不会增加计数。终态事务的残留任务会在再次被领取时清理。
+- 若补偿过程中停机或补偿状态写入失败，恢复后使用原 `<stepID>-compensate` 键重试未确认的补偿。下游补偿也需要按键去重。
+- 以上原子提交和租约校验由内置 PostgreSQL 实现提供。公开 `Store` 接口签名不变，独立自定义存储仍需自行保证并发写入安全。
+- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。`SubmitOnce` 成功时将最终 ID 写入 `def.ID`，冲突或写入失败时保留原值。
 
 ---
 
@@ -468,8 +477,12 @@ CREATE TABLE saga_transactions (
     retry_count     INT          NOT NULL DEFAULT 0,
     last_error      TEXT,
     locked_by       VARCHAR(128),
-    locked_until    TIMESTAMPTZ
+    locked_until    TIMESTAMPTZ,
+    external_key    VARCHAR(256),
+    definition_hash CHAR(64)
 );
+CREATE UNIQUE INDEX uq_saga_tx_external_key ON saga_transactions(external_key)
+    WHERE external_key IS NOT NULL;
 
 -- 步骤表
 CREATE TABLE saga_steps (
@@ -517,7 +530,7 @@ CREATE TABLE saga_poll_tasks (
 );
 ```
 
-> 表结构与 `saga/migrations/saga.sql` 保持一致，补充说明：
+> 以上为结构示意。部署时执行 [完整迁移](../saga/migrations/saga.sql)，其中包含旧库补列和索引。缺少 `auth_ak` 的库会先补列再写注释。
 > - `saga_transactions.locked_by` / `locked_until` 是多实例协调的分布式锁字段，由协调器在抢占事务时写入，业务无需关心。
 > - `saga_steps.auth_ak` 非空时，步骤出站请求通过 `Config.CredentialStore` 解析 SK 并执行 NSP-HMAC-SHA256 签名。
 > - 子表（`saga_steps`、`saga_poll_tasks`）对外键配置了 `ON DELETE CASCADE`，删除事务/步骤会级联清理。
