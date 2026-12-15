@@ -2,18 +2,7 @@
 
 ## 实现概述
 
-已在 `nsp_platform/nsp-common/pkg/config/` 目录下实现了统一的配置管理 SDK，封装了 `github.com/spf13/viper` 作为底层实现。
-
-## 文件结构
-
-```
-nsp-common/
-└── pkg/
-    └── config/
-        ├── config.go        # 对外接口定义
-        ├── viper.go         # viper 实现
-        └── config_test.go   # 单元测试
-```
+包 `github.com/jinleili-zz/nsp-platform/config` 使用 Viper 加载配置。`config.go` 定义接口，`viper.go` 管理配置读取与文件监听。
 
 ## 核心组件
 
@@ -34,23 +23,11 @@ nsp-common/
 
 ### 2. 实现层 (`viper.go`)
 
-- **viperLoader 结构体**: viper 的封装实现
-  - 内部使用 `*viper.Viper` 实例
-  - `sync.RWMutex` 保护回调列表和 viper 内部状态的并发访问
-  - `callbacks []func(func(any) error)` 存储注册的回调
-  - `done chan struct{}` 用于 Close 信号
-  - `closeOnce sync.Once` 保证 Close 幂等
-  - `watchOnce sync.Once` 保证 watcher 只启动一次
+开启 `Watch` 后，首次读取和严格解码成功时，Loader 通过 fsnotify 监听配置文件所在目录。监听初始化失败时 `Load` 返回错误，下次加载可重试。写入、原子替换和符号链接目标切换会触发重读。防抖窗口为 50ms，回调按注册顺序串行执行。重读失败也可能收到通知，`apply` 读取最近一次成功载入的配置。
 
-- **关键特性**:
-  - 严格模式：`Load()` 和热更新回调均使用 `UnmarshalExact`，未知字段报错
-  - 延迟启动 watcher：首次 `Load()` 成功后才启动文件监听，避免与初始化竞争
-  - 并发安全：`Load()` 和热更新回调共享 `mu` 锁，防止 viper 内部状态竞争
-  - 热更新支持：使用 viper.WatchConfig() 和 OnConfigChange()
-  - panic 隔离：对每个回调单独 recover，一个回调崩溃不阻塞后续回调
-  - 回调快照（copy-before-execute）：持锁期间仅拷贝回调列表，执行阶段不持锁
-  - Kubernetes 兼容：fsnotify 已处理软链接原子替换场景
-  - 资源管理：Close() 后不再触发回调，支持多次调用
+`Close` 可重复调用，取消待执行的防抖定时器，等待监听循环退出并关闭监听描述符。回调内可以调用 `Close`。已开始的回调可以执行完，后续回调会跳过。关闭后仍可手动 `Load`，不会重启监听。文件被移除或监听器报错时本轮监听结束，需要创建新 Loader 才能重新监听。
+
+`Load` 和回调的 `apply` 通过同一把互斥锁保护 Viper，并使用 `UnmarshalExact` 检查未知字段。回调在锁外执行，单个回调的 panic 不影响后续回调。监听资源回收、关闭时序和回调并发用例见 `watch_test.go` 与 `callback_serialization_test.go`。
 
 ### 3. 测试覆盖 (`config_test.go`)
 

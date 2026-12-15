@@ -1,6 +1,6 @@
 # Config 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/config`
+> 包路径：`github.com/jinleili-zz/nsp-platform/config`
 
 ## 功能说明
 
@@ -14,6 +14,12 @@ Config 模块解决以下问题：
 
 ---
 
+## 文件监听的生命周期
+
+开启 `Watch` 后，首次读取和严格解码成功时，Loader 通过 fsnotify 监听配置文件所在目录。监听初始化失败时 `Load` 返回错误，下次加载可重试。写入、原子替换和符号链接目标切换会触发重读。防抖窗口为 50ms，回调按注册顺序串行执行。重读失败也可能收到通知，`apply` 读取最近一次成功载入的配置。
+
+`Close` 可重复调用，取消待执行的防抖定时器，等待监听循环退出并关闭监听描述符。回调内可以调用 `Close`。已开始的回调可以执行完，后续回调会跳过。关闭后仍可手动 `Load`，不会重启监听。文件被移除或监听器报错时本轮监听结束，需要创建新 Loader 才能重新监听。
+
 ## 核心接口
 
 ```go
@@ -25,7 +31,7 @@ type Loader interface {
     Load(target any) error
 
     // OnChange 注册配置变更回调
-    // 配置文件变化并成功重载后，按注册顺序触发所有回调
+    // 配置文件变化并尝试重读后，按注册顺序触发所有回调
     // apply 函数用于反序列化最新配置：apply(&newCfg)
     // 如果 Watch=false，回调永远不会触发
     OnChange(fn func(apply func(any) error))
@@ -68,16 +74,14 @@ server:
   write_timeout: 15s
 
 database:
-  host: "localhost"
-  port: 5432
-  name: "nsp_db"
-  user: "postgres"
-  password: "secret"
+  host: ""       # NSP_DATABASE_HOST
+  port: 0        # NSP_DATABASE_PORT
+  name: ""       # NSP_DATABASE_NAME
+  user: ""       # NSP_DATABASE_USER
+  password: ""   # NSP_DATABASE_PASSWORD
 
 redis:
-  addrs:
-    - "redis-0:6379"
-    - "redis-1:6379"
+  addrs: []      # NSP_REDIS_ADDRS
   password: ""
   pool_size: 10
 
@@ -97,7 +101,7 @@ import (
     "fmt"
     "time"
 
-    "github.com/paic/nsp-common/pkg/config"
+    "github.com/jinleili-zz/nsp-platform/config"
 )
 
 // 配置结构体（字段标签使用 mapstructure）
@@ -139,6 +143,7 @@ func main() {
     // 1. 创建配置加载器
     loader, err := config.New(config.Option{
         ConfigFile: "./config/config.yaml",
+        EnvPrefix: "NSP",
     })
     if err != nil {
         panic(err)
@@ -190,7 +195,7 @@ func loadConfig() (*AppConfig, error) {
 
 // 环境变量覆盖示例：
 // NSP_SERVER_PORT=9090        → cfg.Server.Port = 9090
-// NSP_DATABASE_PASSWORD=xxx   → cfg.Database.Password = "xxx"
+// NSP_DATABASE_PASSWORD       → cfg.Database.Password
 // NSP_DEBUG=true              → cfg.Debug = true
 ```
 
@@ -202,8 +207,8 @@ package main
 import (
     "sync"
 
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 var (
@@ -304,8 +309,8 @@ func loadWithPaths() (*AppConfig, error) {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func initLogger(cfg LogConfig) error {
@@ -324,8 +329,8 @@ func initLogger(cfg LogConfig) error {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/config"
-    "github.com/paic/nsp-common/pkg/lock"
+    "github.com/jinleili-zz/nsp-platform/config"
+    "github.com/jinleili-zz/nsp-platform/lock"
 )
 
 func initLockClient(cfg RedisConfig) (lock.Client, error) {
@@ -358,18 +363,16 @@ log:
   service_name: "order-service"
 
 redis:
-  addrs:
-    - "redis-0.redis.default.svc.cluster.local:6379"
-    - "redis-1.redis.default.svc.cluster.local:6379"
+  addrs: []      # NSP_REDIS_ADDRS
   password: ""  # 通过环境变量 NSP_REDIS_PASSWORD 注入
   pool_size: 10
 
 database:
-  host: "postgres.default.svc.cluster.local"
-  port: 5432
-  name: "nsp_order"
-  user: "nsp_user"
-  password: ""  # 通过环境变量 NSP_DATABASE_PASSWORD 注入
+  host: ""       # NSP_DATABASE_HOST
+  port: 0        # NSP_DATABASE_PORT
+  name: ""       # NSP_DATABASE_NAME
+  user: ""       # NSP_DATABASE_USER
+  password: ""   # NSP_DATABASE_PASSWORD
 
 debug: false
 ```
