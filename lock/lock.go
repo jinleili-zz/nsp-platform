@@ -1,4 +1,3 @@
-// pkg/lock/lock.go
 // Package lock provides a distributed lock SDK.
 //
 // Business code depends only on the Client and Lock interfaces,
@@ -14,7 +13,7 @@ import (
 )
 
 // ErrNotAcquired is returned by Acquire or TryAcquire when the lock cannot
-// be obtained because another node currently holds it.
+// be obtained due to contention or an unfinished cycle on the same handle.
 var ErrNotAcquired = errors.New("lock not acquired")
 
 // ErrLockExpired is returned by Release or Renew when the lock has already
@@ -50,19 +49,20 @@ type Client interface {
 // Lock is the distributed lock interface.
 //
 // Named Lock rather than Mutex to avoid conflating it with operating-system
-// mutex semantics. Suitable for any underlying implementation.
+// mutex semantics. Use a separate handle per concurrent owner.
+// Reuse a handle only after Release succeeds or returns ErrLockExpired.
+// A timed-out Release stops automatic renewal and may be retried.
 type Lock interface {
 	// Acquire blocks until the lock is obtained, ctx is cancelled, or ctx
 	// times out.
 	//
 	// Internal retries follow LockOption.RetryCount and RetryDelay.
-	// Returns ErrNotAcquired when all retries are exhausted.
+	// Returns ErrNotAcquired for contention. Redis errors retain their cause.
 	// Returns ctx.Err() when ctx is cancelled or deadline exceeded.
 	Acquire(ctx context.Context) error
 
 	// TryAcquire attempts to obtain the lock without blocking.
-	// Returns immediately; never retries.
-	// Returns ErrNotAcquired on failure.
+	// Makes one attempt. Returns the same categories of errors as Acquire.
 	TryAcquire(ctx context.Context) error
 
 	// Release releases the lock atomically.
@@ -87,7 +87,7 @@ type LockOption struct {
 	// Default: 8s
 	TTL time.Duration
 
-	// RetryCount is the maximum number of retries for Acquire.
+	// RetryCount is the total number of attempts for Acquire (minimum one).
 	// TryAcquire always uses exactly 1 try regardless of this value.
 	// Default: 32
 	RetryCount int
@@ -103,7 +103,7 @@ type LockOption struct {
 	//
 	// When true: after a successful Acquire a background goroutine is
 	// started that calls Renew every TTL/3. The goroutine stops
-	// automatically when Release is called.
+	// on Release, confirmed loss or client shutdown.
 	//
 	// When false: no automatic renewal; callers may call Renew manually.
 	// Default: false
@@ -115,8 +115,8 @@ Usage example:
 
   // Initialise once at service startup.
   client, err := lock.NewRedisClient(lock.RedisOption{
-      Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-      Password: "your-password",
+      Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+      Password: os.Getenv("REDIS_PASSWORD"),
   })
   if err != nil {
       panic(err)
@@ -160,9 +160,9 @@ Usage example:
 
   // Redis ACL example.
   aclClient, err := lock.NewRedisClient(lock.RedisOption{
-      Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-      Username: "svc-lock",
-      Password: "your-password",
+      Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+      Username: os.Getenv("REDIS_USERNAME"),
+      Password: os.Getenv("REDIS_PASSWORD"),
   })
   if err != nil {
       panic(err)

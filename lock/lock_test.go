@@ -1,5 +1,3 @@
-// pkg/lock/lock_test.go
-//
 // # Test strategy: single-node miniredis instead of Redis Cluster
 //
 // miniredis (github.com/alicebob/miniredis/v2) does not implement the Redis
@@ -22,6 +20,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,8 +28,8 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/go-redsync/redsync/v4"
-	goredis "github.com/go-redsync/redsync/v4/redis/goredis/v9"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -93,17 +92,8 @@ func getMiniRedis(t *testing.T) (*miniredis.Miniredis, Client) {
 
 	mr := miniredis.RunT(t)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr: mr.Addr(),
-	})
-
-	pool := goredis.NewPool(rdb)
-	rs := redsync.New(pool)
-
-	c := &redisClient{
-		rs:     rs,
-		closer: nil, // no real client to close for single-node tests
-	}
+	c := newRedisClient(redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true}))
+	t.Cleanup(func() { _ = c.Close() })
 	return mr, c
 }
 
@@ -234,7 +224,8 @@ func TestRelease_PreservesTransportError(t *testing.T) {
 		name:      uniqueName(t, "lock"),
 		unlockErr: context.Canceled,
 	}
-	l := &redisLock{mu: mu}
+	l := &redisLock{client: &redisClient{ctx: context.Background()}}
+	l.adopt(mu)
 
 	err := l.Release(context.Background())
 	if !errors.Is(err, context.Canceled) {
@@ -249,7 +240,8 @@ func TestRelease_TreatsTakenAsExpired(t *testing.T) {
 		name:      uniqueName(t, "lock"),
 		unlockErr: &redsync.ErrTaken{Nodes: []int{0}},
 	}
-	l := &redisLock{mu: mu}
+	l := &redisLock{client: &redisClient{ctx: context.Background()}}
+	l.adopt(mu)
 
 	err := l.Release(context.Background())
 	if !errors.Is(err, ErrLockExpired) {
@@ -304,7 +296,8 @@ func TestRenew_PreservesTransportError(t *testing.T) {
 		name:      uniqueName(t, "lock"),
 		extendErr: context.DeadlineExceeded,
 	}
-	l := &redisLock{mu: mu}
+	l := &redisLock{client: &redisClient{ctx: context.Background()}}
+	l.adopt(mu)
 
 	err := l.Renew(context.Background())
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -378,7 +371,7 @@ func TestAcquire_CtxTimeout(t *testing.T) {
 // propagated into the underlying cluster client options.
 func TestNewRedisClient_UsernameField(t *testing.T) {
 	opt, err := newClusterOptions(RedisOption{
-		Addrs:    []string{"127.0.0.1:6379"},
+		Addrs:    []string{miniredis.RunT(t).Addr()},
 		Username: "svc-lock",
 		Password: "secret",
 	})
@@ -391,6 +384,21 @@ func TestNewRedisClient_UsernameField(t *testing.T) {
 	}
 	if got := opt.Password; got != "secret" {
 		t.Fatalf("ClusterOptions.Password = %q, want %q", got, "secret")
+	}
+	if !opt.ContextTimeoutEnabled {
+		t.Fatal("ClusterOptions.ContextTimeoutEnabled = false, want true: command I/O must honour the caller's deadline")
+	}
+}
+
+// TestNewStandaloneOptions_ContextTimeoutEnabled verifies that the standalone
+// client enforces context deadlines on command I/O as well.
+func TestNewStandaloneOptions_ContextTimeoutEnabled(t *testing.T) {
+	opt, err := newStandaloneOptions(StandaloneRedisOption{Addr: miniredis.RunT(t).Addr()})
+	if err != nil {
+		t.Fatalf("newStandaloneOptions() error = %v", err)
+	}
+	if !opt.ContextTimeoutEnabled {
+		t.Fatal("Options.ContextTimeoutEnabled = false, want true: command I/O must honour the caller's deadline")
 	}
 }
 
@@ -431,7 +439,7 @@ func TestNewRedisClient_UsesConnectivityCheck(t *testing.T) {
 	}
 
 	client, err := NewRedisClient(RedisOption{
-		Addrs:       []string{"127.0.0.1:6379"},
+		Addrs:       []string{miniredis.RunT(t).Addr()},
 		DialTimeout: 10 * time.Millisecond,
 	})
 	if err != nil {
@@ -561,65 +569,140 @@ func TestWithRetryCount(t *testing.T) {
 	}
 }
 
-// TestWithWatchdog verifies that the watchdog keeps the lock alive past its
-// original TTL, and that Release properly stops the watchdog.
-func TestWithWatchdog(t *testing.T) {
-	mr, client := getMiniRedis(t)
-	name := uniqueName(t, "lock")
-
-	l := client.New(name,
-		WithTTL(time.Second),
-		WithWatchdog(),
-	)
-
-	if err := l.Acquire(context.Background()); err != nil {
-		t.Fatalf("Acquire() error = %v", err)
+// waitForTTL polls until the key's TTL in miniredis is at least want, i.e.
+// until a renewal reset it.
+func waitForTTL(t *testing.T, mr *miniredis.Miniredis, name string, want time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if ttl := mr.TTL(name); mr.Exists(name) && ttl >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TTL(%q) = %v, exists=%v, want >= %v (no renewal observed)", name, mr.TTL(name), mr.Exists(name), want)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
-
-	// Sleep longer than TTL – watchdog should have renewed several times.
-	time.Sleep(2500 * time.Millisecond)
-
-	// Lock should still be valid.
-	if err := l.Release(context.Background()); err != nil {
-		t.Fatalf("Release() after watchdog renewals error = %v (expected lock still valid)", err)
-	}
-
-	// After Release, watchdog is stopped. FastForward past TTL and verify a
-	// fresh Acquire succeeds (proving the key has truly expired).
-	time.Sleep(200 * time.Millisecond)
-	mr.FastForward(1500 * time.Millisecond)
-
-	l2 := client.New(name, WithTTL(time.Second))
-	if err := l2.TryAcquire(context.Background()); err != nil {
-		t.Fatalf("TryAcquire() after Release + expiry error = %v", err)
-	}
-	_ = l2.Release(context.Background())
 }
 
-// TestWithWatchdog_SubSecondTTL verifies that watchdog renewals still happen
-// before the original lease expires when TTL is below one second.
-func TestWithWatchdog_SubSecondTTL(t *testing.T) {
-	client := newTestClient(t)
-	name := uniqueName(t, "lock")
+// TestWithWatchdog verifies that the watchdog really renews a held lock, and
+// that without it the lock expires.
+//
+// The timing is driven by miniredis: the TTL only shrinks on FastForward, so
+// sleeping past the TTL proves nothing. Instead the test advances server time
+// into the lease, waits until the TTL has been reset (the renewal happened),
+// then advances past the original TTL and checks who still holds the key.
+func TestWithWatchdog(t *testing.T) {
+	const ttl = 600 * time.Millisecond
+	for _, enabled := range []bool{false, true} {
+		name := uniqueName(t, fmt.Sprintf("watchdog=%v", enabled))
+		mr, client := getMiniRedis(t)
 
-	l1 := client.New(name,
-		WithTTL(500*time.Millisecond),
-		WithWatchdog(),
-	)
+		opts := []func(*LockOption){WithTTL(ttl)}
+		if enabled {
+			opts = append(opts, WithWatchdog())
+		}
+		l := client.New(name, opts...)
+		if err := l.Acquire(context.Background()); err != nil {
+			t.Fatalf("Acquire() error = %v", err)
+		}
+
+		// 200ms of the lease are left.
+		mr.FastForward(400 * time.Millisecond)
+		if enabled {
+			// Renewal resets the TTL to a full lease.
+			waitForTTL(t, mr, name, ttl-20*time.Millisecond)
+		}
+
+		// 700ms after acquisition: longer than one TTL.
+		mr.FastForward(300 * time.Millisecond)
+
+		if got := mr.Exists(name); got != enabled {
+			t.Fatalf("watchdog=%v: key exists after 700ms = %v", enabled, got)
+		}
+
+		err := l.Release(context.Background())
+		if enabled && err != nil {
+			t.Fatalf("Release() error = %v, want nil (lock should still be valid)", err)
+		}
+		if !enabled && !errors.Is(err, ErrLockExpired) {
+			t.Fatalf("Release() error = %v, want ErrLockExpired", err)
+		}
+		if mr.Exists(name) {
+			t.Fatalf("watchdog=%v: key still exists after Release", enabled)
+		}
+	}
+}
+
+// TestWithWatchdog_SubSecondTTL verifies that watchdog renewals keep a
+// sub-second lease alive across more than its TTL, and keep excluding other
+// holders while doing so.
+func TestWithWatchdog_SubSecondTTL(t *testing.T) {
+	const ttl = 500 * time.Millisecond
+	name := uniqueName(t, "lock")
+	mr, client := getMiniRedis(t)
+
+	l1 := client.New(name, WithTTL(ttl), WithWatchdog())
 	if err := l1.Acquire(context.Background()); err != nil {
 		t.Fatalf("l1.Acquire() error = %v", err)
 	}
 
-	time.Sleep(650 * time.Millisecond)
+	// 200ms of the lease are left; wait for a renewal before moving on.
+	mr.FastForward(300 * time.Millisecond)
+	waitForTTL(t, mr, name, ttl-20*time.Millisecond)
 
-	l2 := client.New(name, WithTTL(500*time.Millisecond))
-	err := l2.TryAcquire(context.Background())
-	if !errors.Is(err, ErrNotAcquired) {
+	l2 := client.New(name, WithTTL(ttl))
+	if err := l2.TryAcquire(context.Background()); !errors.Is(err, ErrNotAcquired) {
 		t.Fatalf("l2.TryAcquire() error = %v, want ErrNotAcquired while watchdog is renewing", err)
 	}
 
+	// 700ms after acquisition: longer than the original lease.
+	mr.FastForward(400 * time.Millisecond)
+	if err := l2.TryAcquire(context.Background()); !errors.Is(err, ErrNotAcquired) {
+		t.Fatalf("l2.TryAcquire() error = %v, want ErrNotAcquired after a full lease", err)
+	}
 	if err := l1.Release(context.Background()); err != nil {
-		t.Fatalf("l1.Release() error = %v", err)
+		t.Fatalf("l1.Release() error = %v, want nil", err)
+	}
+	if err := l2.TryAcquire(context.Background()); err != nil {
+		t.Fatalf("l2.TryAcquire() after l1 released error = %v", err)
+	}
+	_ = l2.Release(context.Background())
+}
+
+// TestWithWatchdog_StopsAfterRelease verifies that no renewal is issued once
+// Release has returned.
+func TestWithWatchdog_StopsAfterRelease(t *testing.T) {
+	name := uniqueName(t, "lock")
+	mr, client := getMiniRedis(t)
+	l := client.New(name, WithTTL(600*time.Millisecond), WithWatchdog())
+	if err := l.Acquire(context.Background()); err != nil {
+		t.Fatalf("Acquire() error = %v", err)
+	}
+	rl := l.(*redisLock)
+	lease := rl.currentLease()
+	if err := l.Release(context.Background()); err != nil {
+		t.Fatalf("Release() error = %v", err)
+	}
+
+	// The decisive check: the renewal goroutine has exited.
+	select {
+	case <-lease.wdDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdog goroutine still running after Release")
+	}
+
+	// And nothing reaches Redis afterwards.
+	var renewals atomic.Int32
+	mr.Server().SetPreHook(func(_ *server.Peer, cmd string, args ...string) bool {
+		if cmd == "EVALSHA" {
+			renewals.Add(1)
+		}
+		return false
+	})
+	time.Sleep(450 * time.Millisecond) // more than two renewal intervals
+	if got := renewals.Load(); got != 0 {
+		t.Fatalf("renewal commands issued after Release = %d, want 0", got)
 	}
 }
 

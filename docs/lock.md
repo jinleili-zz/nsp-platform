@@ -14,6 +14,14 @@ Lock 模块解决以下问题：
 
 ---
 
+## 租约与并发使用
+
+每个并发调用方应通过 `client.New(name)` 取得独立对象。同一对象同时只能有一个获取过程或一份尚未释放的租约。重复获取返回 `ErrNotAcquired`，即使 Redis 上已过期也应先调用 `Release` 收尾。确认释放或收到 `ErrLockExpired` 后可以串行复用。切勿保留旧的延迟释放操作跨轮调用，公开接口无法区分同一对象上的旧调用方。
+
+- `Acquire` 依照配置尝试，最少一次。`TryAcquire` 只尝试一次，后续 `Acquire` 仍使用原有预算。非正重试间隔表示立即重试。
+- 竞争失败返回 `ErrNotAcquired`。超时或取消可用 `errors.Is` 检查上下文错误。连接、认证和服务端错误保留原始错误链。获取超时后按本次随机令牌尽力清理，若写入结果不明或清理失败，键可能保留到 TTL 到期。
+- 手动续租和 Watchdog 续租串行执行。确认失锁、调用 `Release` 或关闭客户端都会停止自动续租。释放超时或 Redis 故障后应使用新的限时上下文重试释放。客户端关闭前应先释放锁，关闭本身不会删除持有的键。
+
 ## 核心接口
 
 ```go
@@ -37,8 +45,8 @@ type Lock interface {
     Acquire(ctx context.Context) error
 
     // TryAcquire 非阻塞尝试获取锁
-    // 立即返回，不重试
-    // 返回 ErrNotAcquired 表示锁被其他节点持有
+    // 仅尝试一次，仍需等待 Redis 响应
+    // 返回 ErrNotAcquired 表示锁竞争或当前对象仍在使用中
     TryAcquire(ctx context.Context) error
 
     // Release 释放锁
@@ -86,7 +94,7 @@ type Lock interface {
 
 | 字段名 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `Addr` | `string` | **必填** | Redis 地址，如 `localhost:6379` |
+| `Addr` | `string` | **必填** | Redis 地址，通过 `REDIS_ADDR` 传入 |
 | `Username` | `string` | `""` | Redis ACL 用户名，空值时退回传统密码认证 |
 | `Password` | `string` | `""` | Redis AUTH 密码 |
 | `PoolSize` | `int` | `10` | 连接池大小 |
@@ -112,6 +120,8 @@ import (
     "context"
     "errors"
     "fmt"
+    "os"
+    "strings"
     "time"
 
     "github.com/jinleili-zz/nsp-platform/lock"
@@ -120,8 +130,8 @@ import (
 func main() {
     // 1. 创建客户端（生产环境使用 Redis Cluster）
     client, err := lock.NewRedisClient(lock.RedisOption{
-        Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-        Password: "your-password",
+        Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+        Password: os.Getenv("REDIS_PASSWORD"),
     })
     if err != nil {
         panic(err)
@@ -157,7 +167,7 @@ func main() {
 
 ```go
 client, err := lock.NewStandaloneRedisClient(lock.StandaloneRedisOption{
-    Addr: "localhost:6379",
+    Addr: os.Getenv("REDIS_ADDR"),
 })
 if err != nil {
     panic(err)
@@ -172,9 +182,9 @@ orderLock := client.New("order:pay:ORD-123", lock.WithTTL(10*time.Second))
 
 ```go
 client, err := lock.NewRedisClient(lock.RedisOption{
-    Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-    Username: "svc-lock",
-    Password: "your-password",
+    Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+    Username: os.Getenv("REDIS_USERNAME"),
+    Password: os.Getenv("REDIS_PASSWORD"),
 })
 if err != nil {
     panic(err)
@@ -409,5 +419,5 @@ func good2(client lock.Client, ctx context.Context) {
 
 | 错误 | 说明 | 处理建议 |
 |------|------|----------|
-| `ErrNotAcquired` | 锁被其他节点持有 | 重试或返回"资源繁忙" |
+| `ErrNotAcquired` | 锁竞争或当前对象仍在使用中 | 重试或返回"资源繁忙" |
 | `ErrLockExpired` | 锁已过期或不属于当前持有者 | 检查 TTL 设置，考虑启用 Watchdog |

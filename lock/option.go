@@ -1,4 +1,3 @@
-// pkg/lock/option.go
 // Package lock – functional options for LockOption.
 package lock
 
@@ -24,7 +23,7 @@ func WithTTL(d time.Duration) func(*LockOption) {
 	}
 }
 
-// WithRetryCount sets the maximum number of Acquire retries.
+// WithRetryCount sets the total number of Acquire attempts, including the first (minimum one).
 //
 // TryAcquire always uses exactly one try regardless of this value.
 func WithRetryCount(n int) func(*LockOption) {
@@ -36,7 +35,7 @@ func WithRetryCount(n int) func(*LockOption) {
 // WithRetryDelay sets the base wait duration between consecutive Acquire retries.
 //
 // The actual wait per retry is RetryDelay + random jitter in [0, RetryDelay/2)
-// to reduce thundering-herd contention.
+// to reduce thundering-herd contention. Non-positive delays skip the wait.
 func WithRetryDelay(d time.Duration) func(*LockOption) {
 	return func(o *LockOption) {
 		o.RetryDelay = d
