@@ -633,8 +633,8 @@ cron:job:daily-report    // 定时任务防并发锁
 
 ```go
 client, err := lock.NewRedisClient(lock.RedisOption{
-    Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-    Password: "your-redis-password",
+    Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+    Password: os.Getenv("REDIS_PASSWORD"),
 })
 if err != nil {
     panic(err)
@@ -677,7 +677,7 @@ defer l.Release(ctx)
 
 ```go
 client, err := lock.NewStandaloneRedisClient(lock.StandaloneRedisOption{
-    Addr: "localhost:6379",
+    Addr: os.Getenv("REDIS_ADDR"),
 })
 ```
 
@@ -824,8 +824,7 @@ loader, err := config.New(config.Option{
 ```yaml
 # config/config.yaml
 redis:
-  addrs:
-    - "redis-0.redis.svc.cluster.local:6379"
+  addrs: []  # NSP_REDIS_ADDRS
   password: ""  # 通过环境变量 NSP_REDIS_PASSWORD 注入
 database:
   password: ""  # 通过环境变量 NSP_DATABASE_PASSWORD 注入
@@ -1004,7 +1003,7 @@ Saga 模块为 NSP 平台提供 **SAGA 分布式事务**能力。通过预定义
 ```go
 // import "github.com/jinleili-zz/nsp-platform/saga"
 
-engine, err := saga.NewEngine(&saga.Config{DSN: "postgres://..."})
+engine, err := saga.NewEngine(&saga.Config{DSN: os.Getenv("TEST_DSN")})
 engine.Start(ctx)               // 启动协调器和轮询器后台任务
 txID, err := engine.Submit(ctx, def)  // 提交事务
 status, err := engine.Query(ctx, txID) // 查询状态
@@ -1122,66 +1121,18 @@ for _, step := range status.Steps {
 
 1. **幂等性要求**：每个 Action 和 Compensate 接口必须幂等，引擎可能重试同一步骤。
 2. **补偿不可失败**：Compensate 接口可靠性要求高于 Action，补偿失败需人工介入。
-3. **数据库迁移**：使用前需先建表，参考下方 SQL 或 `nsp-common/migrations/saga.sql`。
-4. **引擎重启恢复**：持久化到 PostgreSQL 的未完成事务会在引擎重启后自动恢复执行。
+3. **数据库迁移**：建表及旧库升级使用 [saga/migrations/saga.sql](saga/migrations/saga.sql)。
+4. **引擎重启恢复**：引擎启动及周期扫描都会调度未持锁或租约过期的未完成事务。
 
 #### 数据库表结构
 
-```sql
--- 事务表
-CREATE TABLE saga_transactions (
-    id              VARCHAR(64)  PRIMARY KEY,
-    status          VARCHAR(20)  NOT NULL,
-    payload         JSONB,
-    current_step    INT          NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    finished_at     TIMESTAMPTZ,
-    timeout_at      TIMESTAMPTZ,
-    retry_count     INT          NOT NULL DEFAULT 0,
-    last_error      TEXT
-);
+| 表 | 用途 |
+| --- | --- |
+| `saga_transactions` | 事务状态、进度、外部幂等键和协调器租约 |
+| `saga_steps` | 步骤定义、响应、次数、终态和错误原因 |
+| `saga_poll_tasks` | 异步步骤的下次轮询时间和领取租约。提交终态时同步物理删除任务 |
 
--- 步骤表
-CREATE TABLE saga_steps (
-    id                  VARCHAR(64)  PRIMARY KEY,
-    transaction_id      VARCHAR(64)  NOT NULL REFERENCES saga_transactions(id),
-    step_index          INT          NOT NULL,
-    name                VARCHAR(128) NOT NULL,
-    step_type           VARCHAR(20)  NOT NULL,
-    status              VARCHAR(20)  NOT NULL,
-    action_method       VARCHAR(10)  NOT NULL,
-    action_url          TEXT         NOT NULL,
-    action_payload      JSONB,
-    action_response     JSONB,
-    compensate_method   VARCHAR(10)  NOT NULL,
-    compensate_url      TEXT         NOT NULL,
-    compensate_payload  JSONB,
-    poll_url            TEXT,
-    poll_interval_sec   INT          DEFAULT 5,
-    poll_max_times      INT          DEFAULT 60,
-    poll_count          INT          NOT NULL DEFAULT 0,
-    poll_success_path   TEXT,
-    poll_success_value  TEXT,
-    poll_failure_path   TEXT,
-    poll_failure_value  TEXT,
-    retry_count         INT          NOT NULL DEFAULT 0,
-    max_retry           INT          NOT NULL DEFAULT 3,
-    last_error          TEXT,
-    UNIQUE (transaction_id, step_index)
-);
-
--- 轮询任务表
-CREATE TABLE saga_poll_tasks (
-    id              BIGSERIAL    PRIMARY KEY,
-    step_id         VARCHAR(64)  NOT NULL REFERENCES saga_steps(id),
-    transaction_id  VARCHAR(64)  NOT NULL,
-    next_poll_at    TIMESTAMPTZ  NOT NULL,
-    locked_until    TIMESTAMPTZ,
-    locked_by       VARCHAR(64),
-    UNIQUE (step_id)
-);
-```
+更多说明见 [Saga 模块](docs/saga.md)。
 
 #### 错误类型
 
@@ -1293,7 +1244,7 @@ type Task struct {
 **Producer：发布任务**
 
 ```go
-broker := asynqbroker.NewBroker(asynq.RedisClientOpt{Addr: "localhost:6379"})
+broker := asynqbroker.NewBroker(asynq.RedisClientOpt{Addr: os.Getenv("REDIS_ADDR")})
 defer broker.Close()
 
 params, _ := json.Marshal(map[string]any{"vlan_id": 100})
@@ -1311,7 +1262,7 @@ _, err := broker.Publish(ctx, &taskqueue.Task{
 **Worker：消费任务**
 
 ```go
-consumer := asynqbroker.NewConsumer(asynq.RedisClientOpt{Addr: "localhost:6379"}, asynqbroker.ConsumerConfig{
+consumer := asynqbroker.NewConsumer(asynq.RedisClientOpt{Addr: os.Getenv("REDIS_ADDR")}, asynqbroker.ConsumerConfig{
     Queues:      map[string]int{"tasks_switch_high": 6, "tasks_switch": 3},
     Concurrency: 10,
 })
@@ -1383,7 +1334,7 @@ consumer.Handle("create_vlan", func(ctx context.Context, task *taskqueue.Task) e
 r := gin.New()
 r.Use(middleware.GinRecovery())            // 1. 捕获 panic，防止服务崩溃
 r.Use(trace.TraceMiddleware(instanceId))   // 2. 注入 trace_id / span_id
-r.Use(logger.AccessLogMiddleware())        // 3. 记录访问日志（需 trace 先注入）
+r.Use(middleware.GinLogger())              // 3. 记录访问日志（需 trace 先注入）
 r.Use(auth.AKSKAuthMiddleware(verifier, opt)) // 4. 验证 AK/SK 签名
 // Handler 接收到完整的请求上下文
 ```
@@ -1404,7 +1355,7 @@ HTTP 请求
     │ logger.ContextWithSpanID(ctx, tc.SpanId)
     │ 响应头写入 X-B3-TraceId / X-Request-Id
     ▼
-[AccessLogMiddleware]
+[GinLogger]
     │ 从 ctx 读取 trace_id / span_id 写入访问日志
     ▼
 [AKSKAuthMiddleware]
