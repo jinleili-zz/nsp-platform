@@ -148,7 +148,7 @@ func (l *viperLoader) Close() {
 	l.closeOnce.Do(func() {
 		l.mu.Lock()
 		// Closing done under the lock makes it atomic with the closed checks
-		// in scheduleCallbacks and executeCallbacks.
+		// in reload and executeCallbacks.
 		close(l.done)
 		if l.debounceTimer != nil {
 			l.debounceTimer.Stop()
@@ -235,7 +235,6 @@ func (l *viperLoader) watchLoop(w *fsnotify.Watcher, configFile, realConfigFile 
 				// file behind it changed.
 				realConfigFile = currentConfigFile
 				l.reload()
-				l.scheduleCallbacks()
 			case isConfigFile && event.Has(fsnotify.Remove):
 				// Nothing is left to reload from. As in viper.WatchConfig,
 				// watching ends here and is not resumed if the file reappears.
@@ -266,18 +265,11 @@ func (l *viperLoader) reload() {
 	// callbacks: viper keeps the last successfully loaded configuration, which
 	// is what apply() then hands to them.
 	_ = l.v.ReadInConfig()
-}
 
-// scheduleCallbacks (re)arms the debounce timer, so that a burst of events
-// results in a single callback invocation.
-// fsnotify on Linux may fire multiple events for a single file write (e.g., WRITE + CHMOD,
-// or multiple WRITE events).
-func (l *viperLoader) scheduleCallbacks() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.isClosed() {
-		return
-	}
+	// apply reads the latest configuration. Supersede any older waiting
+	// batch under the same lock as the reload, so a slow callback cannot
+	// dispatch this version before its own quiet window has elapsed.
+	l.pending = false
 	if l.debounceTimer != nil {
 		l.debounceTimer.Stop()
 	}

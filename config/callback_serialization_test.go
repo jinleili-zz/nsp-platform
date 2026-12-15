@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -64,4 +65,59 @@ func TestWatchSerializesBatches(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("second callback did not start")
 	}
+}
+
+func TestReloadSupersedesPendingBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	synctest.Test(t, func(t *testing.T) {
+		// Drive the same reload path as fsnotify with a deterministic clock.
+		l, err := newViperLoader(Option{ConfigFile: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		events := make(chan int, 4)
+		resume := make(chan struct{})
+		l.OnChange(func(apply func(any) error) {
+			var cfg struct{ Key int }
+			if err := apply(&cfg); err != nil {
+				t.Error(err)
+				return
+			}
+			events <- cfg.Key
+			if cfg.Key == 1 {
+				<-resume
+			}
+		})
+		load := func(contents string) {
+			t.Helper()
+			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			l.reload()
+		}
+		load(`{"key":1}`)
+		time.Sleep(l.debounceDelay)
+		synctest.Wait()
+		if len(events) != 1 || <-events != 1 {
+			t.Fatal("first batch did not start")
+		}
+		load(`{"key":2}`)
+		time.Sleep(l.debounceDelay)
+		synctest.Wait()
+		if !l.pending {
+			t.Fatal("second batch did not queue")
+		}
+		load(`{"key":3}`)
+		close(resume)
+		synctest.Wait()
+		if len(events) != 0 {
+			t.Fatal("stale pending batch dispatched early")
+		}
+		time.Sleep(2 * l.debounceDelay)
+		synctest.Wait()
+		if len(events) != 1 || <-events != 3 {
+			t.Fatal("expected one callback with the latest configuration")
+		}
+	})
 }
