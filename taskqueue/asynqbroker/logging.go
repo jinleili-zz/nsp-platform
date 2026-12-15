@@ -15,7 +15,7 @@ const (
 
 type BrokerConfig struct {
 	Logger          logger.Logger
-	DefaultTimeout  time.Duration // Broker-wide default task timeout; zero means not set
+	DefaultTimeout  time.Duration // Broker-wide default task timeout; zero means not set; positive values are rounded up to whole seconds
 	DefaultMaxRetry *int          // Broker-wide default max retry; nil means not set
 }
 

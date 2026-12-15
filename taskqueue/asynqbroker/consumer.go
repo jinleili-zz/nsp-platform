@@ -32,11 +32,13 @@ type ConsumerConfig struct {
 	Logger asynq.Logger
 	// RuntimeLogger is the optional repository logger for wrapper runtime logs.
 	RuntimeLogger logger.Logger
-	// IsFailure decides whether an error returned by the handler counts as a failure.
-	// Returning false still retries the task, but the retried counter is NOT incremented,
-	// so the task is never archived (dead-lettered) due to exhausting retries.
-	// For rate limiting, set this so rate-limit errors return false. nil keeps asynq's
-	// default (every error counts as a failure).
+	// IsFailure decides whether an error returned by the handler counts as a failure,
+	// but only while retry budget remains (task.Retried < task.MaxRetry).
+	// Returning false still schedules a retry, but the retried counter is NOT incremented,
+	// so rate-limit errors do not consume retry budget while budget remains.
+	// When MaxRetry is 0, or on the final attempt after retries are exhausted
+	// (task.Retried >= task.MaxRetry), asynq archives the task immediately without
+	// calling IsFailure. nil keeps asynq's default (every error counts as a failure).
 	IsFailure func(error) bool
 	// RetryDelayFunc computes the delay before a failed task is retried.
 	// nil keeps asynq's default exponential backoff. For rate limiting, combine it with

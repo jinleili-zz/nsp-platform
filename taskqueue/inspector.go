@@ -57,6 +57,8 @@ type TaskReader interface {
 
 	// ListTasks 按状态分页列出任务。
 	// opts 为 nil 时使用默认分页（第 1 页，每页 30 条）。
+	// TaskStatePending 合并普通 pending 与 aggregating 任务并按稳定全局顺序分页；
+	// 若部分数据源或统计读取失败，返回非 nil 错误，调用方不得将结果视为完整。
 	ListTasks(ctx context.Context, queue string, state TaskState, opts *ListOptions) (*TaskListResult, error)
 }
 
@@ -82,14 +84,18 @@ type TaskController interface {
 	// CancelTask 向正在执行的任务发送取消信号（尽力而为，不保证成功）。
 	CancelTask(ctx context.Context, taskID string) error
 
-	// BatchDeleteTasks 批量删除指定状态的所有任务，返回删除数量。
-	// 注意：状态与 TaskState 枚举一一对应，不做合并（见 TaskState 说明）。
+	// BatchDeleteTasks 批量删除指定状态的所有任务，返回已删除数量和错误。
+	// TaskStatePending 包含普通 pending 与 aggregating 任务（见 TaskState 说明）。
+	// 若中途失败或 ctx 被取消，返回已完成的数量和对应错误；已发出的底层命令可能已完成，不承诺撤销。
 	BatchDeleteTasks(ctx context.Context, queue string, state TaskState) (int, error)
 
-	// BatchRunTasks 批量将指定状态的所有任务提升为 pending，返回操作数量。
+	// BatchRunTasks 批量将指定状态的所有任务提升为 pending，返回已操作数量和错误。
+	// 若中途失败或 ctx 被取消，返回已完成的数量和对应错误。
 	BatchRunTasks(ctx context.Context, queue string, state TaskState) (int, error)
 
-	// BatchArchiveTasks 批量将指定状态的所有任务归档，返回操作数量。
+	// BatchArchiveTasks 批量将指定状态的所有任务归档，返回已操作数量和错误。
+	// asynq 的批量归档保持原有范围，仅处理普通 pending，保留分组中的任务。
+	// 若中途失败或 ctx 被取消，返回已完成的数量和对应错误；已发出的底层命令可能已完成，不承诺撤销。
 	BatchArchiveTasks(ctx context.Context, queue string, state TaskState) (int, error)
 }
 
@@ -120,13 +126,13 @@ type QueueController interface {
 
 // QueueStats 是某队列在某一时刻的统计快照。
 type QueueStats struct {
-	Queue     string    // 队列名称
-	Pending   int       // 等待执行的任务数（不含 Scheduled）
-	Scheduled int       // 延迟调度中的任务数
-	Active    int       // 正在执行的任务数
-	Retry     int       // 等待重试的任务数
-	Failed    int       // 已失败的任务数（死信/归档）
-	Completed int       // 已完成的任务数（需后端开启 Retention）
+	Queue     string // 队列名称
+	Pending   int    // 等待执行的任务数（含 aggregating，不含 Scheduled，与 ListTasks(TaskStatePending) 口径一致）
+	Scheduled int    // 延迟调度中的任务数
+	Active    int    // 正在执行的任务数
+	Retry     int    // 等待重试的任务数
+	Failed    int    // 已失败的任务数（死信/归档）
+	Completed int    // 已完成的任务数（需后端开启 Retention）
 
 	// Paused 队列是否已暂停。
 	// 仅部分后端（如 asynq）支持队列暂停功能，
@@ -141,7 +147,7 @@ type QueueStats struct {
 type TaskState string
 
 const (
-	// TaskStatePending 任务等待立即执行。
+	// TaskStatePending 任务等待执行（在 asynq 中包含普通 pending 与等待聚合的 aggregating 任务）。
 	TaskStatePending TaskState = "pending"
 
 	// TaskStateScheduled 任务延迟调度中（有 NextProcessAt）。
