@@ -223,12 +223,14 @@ func (m *stalledExtension) ExtendContext(context.Context) (bool, error) {
 
 func TestReleaseDeadlineDuringWatchdogRenewal(t *testing.T) {
 	_, c := getMiniRedis(t)
-	l := c.New("blocked", WithWatchdog(), WithTTL(90*time.Millisecond)).(*redisLock)
+	// The final TryAcquire uses a real Redis round trip with a per-attempt
+	// budget of 5% of TTL. Keep that independent of the 25ms Release test.
+	l := c.New("blocked", WithWatchdog(), WithTTL(1500*time.Millisecond)).(*redisLock)
 	m := &stalledExtension{fakeMutex: fakeMutex{unlockOK: true}, entered: make(chan struct{}), unblock: make(chan struct{})}
 	ls := l.adopt(m)
 	select {
 	case <-m.entered:
-	case <-time.After(time.Second):
+	case <-time.After(3 * time.Second):
 		close(m.unblock)
 		t.Fatal("watchdog didn't renew")
 	}
