@@ -1,6 +1,7 @@
 package asynqbroker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 
@@ -22,12 +23,14 @@ type taskEnvelope struct {
 }
 
 // wrapWithTrace extracts TraceContext from ctx and wraps the payload into an
-// envelope. If neither trace, reply, nor metadata is present, or serialization
-// fails, the original payload is returned unchanged (graceful degradation).
+// envelope. Wrap an otherwise raw message too if it would be decoded as
+// an envelope. Consumers unwrap exactly one layer.
 func wrapWithTrace(ctx context.Context, payload []byte, reply *taskqueue.ReplySpec, metadata map[string]string) []byte {
 	tc, ok := trace.TraceFromContext(ctx)
-	if (!ok || tc == nil) && reply == nil && len(metadata) == 0 {
-		return payload
+	if (!ok || tc == nil || tc.TraceID == "" && tc.SpanId == "") && reply == nil && len(metadata) == 0 {
+		if decodeEnvelope(payload) == nil {
+			return payload
+		}
 	}
 
 	env := taskEnvelope{
@@ -59,11 +62,10 @@ func wrapWithTrace(ctx context.Context, payload []byte, reply *taskqueue.ReplySp
 	return data
 }
 
-// unwrapEnvelope splits an asynq payload into the original business payload
-// and envelope metadata. If the data is not in envelope format (legacy messages),
-// it returns the original payload with nil reply and empty metadata for
-// backward compatibility.
-func unwrapEnvelope(data []byte) (payload []byte, traceMeta map[string]string, reply *taskqueue.ReplySpec, businessMeta map[string]string) {
+func decodeEnvelope(data []byte) *taskEnvelope {
+	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
 	var probe struct {
 		Version *int  `json:"_v"`
 		Sampled *bool `json:"_smpl"`
@@ -71,11 +73,31 @@ func unwrapEnvelope(data []byte) (payload []byte, traceMeta map[string]string, r
 		Payload json.RawMessage `json:"payload"`
 	}
 	if err := json.Unmarshal(data, &probe); err != nil || probe.Version == nil || *probe.Version != 1 || probe.Sampled == nil || probe.Payload == nil {
-		return data, nil, nil, map[string]string{}
+		return nil
 	}
 
 	var env taskEnvelope
-	if err := json.Unmarshal(data, &env); err != nil {
+	if bytes.Equal(probe.Payload, []byte("null")) {
+		// A null payload has no base64 data to identify it. Only accept the
+		// fields and metadata that a v1 producer would actually emit.
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&env) != nil || (env.TraceID == "" && env.SpanID == "" && env.ReplyTo == nil && len(env.Meta) == 0) {
+			return nil
+		}
+	} else if json.Unmarshal(data, &env) != nil {
+		return nil
+	}
+	return &env
+}
+
+// unwrapEnvelope splits an asynq payload into the original business payload
+// and envelope metadata. If the data is not in envelope format (legacy messages),
+// it returns the original payload with nil reply and empty metadata for
+// backward compatibility.
+func unwrapEnvelope(data []byte) (payload []byte, traceMeta map[string]string, reply *taskqueue.ReplySpec, businessMeta map[string]string) {
+	env := decodeEnvelope(data)
+	if env == nil {
 		return data, nil, nil, map[string]string{}
 	}
 

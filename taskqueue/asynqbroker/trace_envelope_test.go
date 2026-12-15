@@ -676,3 +676,26 @@ func TestConsumerAndInspectorSeeSameUnwrappedPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestRawObjectsResemblingEnvelopes(t *testing.T) {
+	for _, raw := range []string{
+		`{"_v":1,"_smpl":false,"payload":null,"result":"important"}`,
+		`{"_v":1,"_smpl":false,"payload":null}`,
+		`{"_v":1,"_smpl":false,"_meta":{"k":"v"},"payload":null,"result":"important"}`,
+	} {
+		payload, traceMeta, reply, meta := unwrapEnvelope([]byte(raw))
+		if string(payload) != raw || traceMeta != nil || reply != nil || len(meta) != 0 {
+			t.Fatalf("legacy object was decoded as an envelope: %s", raw)
+		}
+	}
+	for _, raw := range []string{
+		`{"_v":1,"_smpl":false,"_meta":{"k":"v"},"payload":null}`,
+		`{"_v":1,"_smpl":true,"_rto":{"Queue":"reply"},"payload":"YWJj"}`,
+	} {
+		wire := wrapWithTrace(context.Background(), []byte(raw), nil, nil)
+		payload, traceMeta, reply, meta := unwrapEnvelope(wire)
+		if string(payload) != raw || traceMeta != nil || reply != nil || len(meta) != 0 {
+			t.Fatalf("raw object did not survive publish: %s", raw)
+		}
+	}
+}

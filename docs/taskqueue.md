@@ -106,13 +106,14 @@ type Consumer interface {
 - `_meta`: `Task.Metadata`
 - `payload`: 原始业务 payload 的 base64 字符串；当 `Task.Payload == nil` 时编码为 JSON `null`
 
-如果三者都不存在，则直接发送原始 payload，兼容旧消息。
+如果三者都不存在，通常直接发送原始 payload。
 
 envelope 解包会区分**显式 `null`** 与**字段缺失**：
 
 - `"payload": null` 会被识别为合法 envelope 并还原为 `nil` 业务载荷，同时保留 `_rto`（Reply）、`_meta`（Metadata）与 trace 信息。
 - `[]byte{}` 会还原为空字节切片（长度 `0`）。
 - 只有同时包含 `_v: 1`、非空 `_smpl` 与 `payload` 键的消息才视为 envelope；缺少任一必需字段、版本不匹配或格式非法的数据均按旧消息/原始业务数据原样返回。
+- 空载荷封套还须包含追踪、回复或元数据中的至少一项，且只允许 v1 已知字段。发布时，若原始业务数据本身能被识别为封套，SDK 会额外封装一层。消费端和 Inspector 只解包一次。已入队且与合法封套完全相同的原始消息无法自动区分。
 
 ### 消费行为
 

@@ -218,6 +218,7 @@ envelope 对空载荷与旧消息的兼容约定：
 - 当 `Task.Payload == nil` 时，envelope 中编码为 `"payload": null`；解包（包括 `Consumer` 与 `Inspector` 的 `TaskDetail.Payload`）会还原为 `nil`，同时保留 `Reply`、`Metadata` 和 trace。
 - 当 `Task.Payload` 为 `[]byte{}` 时，解包还原为空字节切片（长度 `0`）。
 - 解包会区分**显式 `null`** 与**缺少 `payload` 字段**：只有同时包含合法 `_v: 1`、非空 `_smpl` 和 `payload` 键的消息才按 envelope 解析；缺少任一必需字段、版本不匹配或格式非法的旧消息/原始 JSON 均原样透传，不会丢失业务数据。
+- 空载荷封套还须包含追踪、回复或元数据中的至少一项，且只允许 v1 已知字段。发布时，若原始业务数据本身能被识别为封套，SDK 会额外封装一层。消费端和 Inspector 只解包一次。已入队且与合法封套完全相同的原始消息无法自动区分。
 
 ## Priority 的现实语义
 
