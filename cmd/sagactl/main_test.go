@@ -269,3 +269,9 @@ func (f *fakeObserverService) GetTransactionDetail(_ context.Context, txID strin
 type nopCloser struct{}
 
 func (nopCloser) Close() error { return nil }
+
+func TestSummaryPreservesResourceID(t *testing.T) {
+	if got := summarizeJSON([]byte(`{ "id": 9007199254740993 }`), 80); got != `{"id":9007199254740993}` {
+		t.Fatal(got)
+	}
+}

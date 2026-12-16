@@ -4,6 +4,7 @@
 package saga
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -171,6 +172,49 @@ func jsonValueToString(value any) (string, error) {
 	switch v := value.(type) {
 	case string:
 		return v, nil
+	case json.Number:
+		// Preserve exact IDs and match numeric zeros and trailing fractional zeros.
+		n := v.String()
+		if i := strings.IndexAny(n, "eE"); i >= 0 {
+			if strings.Trim(n[:i], "-0.") == "" {
+				return "0", nil
+			}
+			// Keep exponent notation equivalent to its decimal form for
+			// matching, without rounding large IDs through float64. Bound
+			// expansion for exponents outside the former float64 range.
+			exp, err := strconv.Atoi(n[i+1:])
+			if err != nil || exp < -324 || exp > 308 {
+				return n, nil
+			}
+			sign := ""
+			mantissa := n[:i]
+			if strings.HasPrefix(mantissa, "-") {
+				sign, mantissa = "-", mantissa[1:]
+			}
+			whole, fraction, _ := strings.Cut(mantissa, ".")
+			digits := whole + fraction
+			point := len(whole) + exp
+			switch {
+			case point <= 0:
+				n = "0." + strings.Repeat("0", -point) + digits
+			case point >= len(digits):
+				n = digits + strings.Repeat("0", point-len(digits))
+			default:
+				n = digits[:point] + "." + digits[point:]
+			}
+			n = strings.TrimLeft(n, "0")
+			if strings.HasPrefix(n, ".") {
+				n = "0" + n
+			}
+			n = sign + n
+		}
+		if strings.Contains(n, ".") {
+			n = strings.TrimSuffix(strings.TrimRight(n, "0"), ".")
+		}
+		if n == "-0" {
+			return "0", nil
+		}
+		return n, nil
 	case float64:
 		// Check if it's an integer
 		if v == float64(int64(v)) {

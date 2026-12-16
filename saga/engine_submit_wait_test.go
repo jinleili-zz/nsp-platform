@@ -209,7 +209,7 @@ func TestSubmitAndWaitWithoutStartReturnsContextError(t *testing.T) {
 	setSubmitAndWaitTestIntervals(t, 10*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond, 3)
 
 	engine, err := NewEngine(&Config{
-		DSN:         getTestDSN(),
+		DSN:         getTestDSN(t),
 		WorkerCount: 1,
 		HTTPTimeout: 2 * time.Second,
 	})
@@ -275,7 +275,6 @@ func TestSubmitAndWaitTimeoutWaitsForCompensation(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "submit-wait-timeout")
-	cleanTables(t, engine.DB())
 	engine.coordinator.config.TimeoutScanInterval = 100 * time.Millisecond
 	ctx := context.Background()
 	if err := engine.Start(ctx); err != nil {

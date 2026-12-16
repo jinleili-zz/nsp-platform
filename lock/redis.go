@@ -1,5 +1,3 @@
-// pkg/lock/redis.go
-//
 // # Why ClusterClient instead of Redlock multi-node
 //
 // Redlock is designed for N completely independent Redis instances where
@@ -25,10 +23,25 @@
 //
 // Redis Cluster supports only DB 0. RedisOption intentionally omits a DB
 // field to prevent misconfiguration.
+//
+// # Lifecycle
+//
+// One Lock object carries at most one unfinished acquisition cycle. A cycle
+// starts when Acquire or TryAcquire succeeds and ends when Release reports
+// that the lock is gone (released, or no longer owned by this token). Every
+// cycle owns a lease: a redsync mutex with its own random token plus an
+// optional watchdog. Renew and Release always act on the lease captured when
+// they are called, never on "whatever the object holds now".
+//
+// The state mutex protects only two fields (the current lease and the
+// in-progress flag). It is never held across a network call or while waiting
+// for a goroutine, so acquisition, renewal and shutdown cannot deadlock.
 package lock
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -42,6 +55,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const cleanupTimeout = time.Second
+
 var clusterConnectivityCheck = pingRedisConnectivity
 
 // RedisOption holds configuration for the Redis Cluster client.
@@ -51,7 +66,7 @@ type RedisOption struct {
 	// At least one address is required; go-redis will discover the remaining
 	// nodes automatically. Providing all known nodes improves initialisation
 	// resilience.
-	// Example: []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"}
+	// Example: strings.Split(os.Getenv("REDIS_ADDR"), ",")
 	Addrs []string
 
 	// Username is the Redis ACL username. Leave empty to use password-only auth.
@@ -100,15 +115,23 @@ func NewRedisClient(opt RedisOption) (Client, error) {
 	// Validate connectivity with a bounded timeout.
 	checkCtx, cancel := context.WithTimeout(context.Background(), clusterOpt.DialTimeout)
 	defer cancel()
-	if err := clusterConnectivityCheck(checkCtx, clusterClient); err != nil {
+	if err := checkedResult(checkCtx, clusterConnectivityCheck(checkCtx, clusterClient)); err != nil {
 		_ = clusterClient.Close()
 		return nil, fmt.Errorf("lock: redis cluster unreachable: %w", err)
 	}
 
-	pool := goredis.NewPool(clusterClient)
-	rs := redsync.New(pool)
+	return newRedisClient(clusterClient), nil
+}
 
-	return &redisClient{rs: rs, closer: clusterClient}, nil
+// A socket deadline may fire just before the context timer is scheduled.
+func checkedResult(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 type redisPinger interface {
@@ -147,13 +170,25 @@ func newClusterOptions(opt RedisOption) (*redis.ClusterOptions, error) {
 		WriteTimeout:   opt.WriteTimeout,
 		RouteByLatency: opt.RouteByLatency,
 		RouteRandomly:  opt.RouteRandomly,
+		// Make command I/O, pool waits and dials honour the caller's context
+		// deadline. The socket read/write timeouts stay in effect as the upper
+		// bound (go-redis uses whichever deadline is earlier).
+		ContextTimeoutEnabled: true,
 	}, nil
 }
 
-// redisClient implements Client using redsync.
 type redisClient struct {
-	rs     *redsync.Redsync
-	closer io.Closer // underlying Redis client (ClusterClient or Client)
+	rs        *redsync.Redsync
+	closer    io.Closer
+	ctx       context.Context
+	cancelCtx context.CancelFunc
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newRedisClient(rdb redis.UniversalClient) *redisClient {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &redisClient{rs: redsync.New(goredis.NewPool(rdb)), closer: rdb, ctx: ctx, cancelCtx: cancel}
 }
 
 // New creates a named distributed Lock.
@@ -165,228 +200,376 @@ func (c *redisClient) New(name string, opts ...func(*LockOption)) Lock {
 		fn(&opt)
 	}
 
-	// Build redsync options from LockOption.
+	// Build redsync options from LockOption. The number of tries is applied
+	// per acquisition cycle, so Acquire and TryAcquire never affect each other.
 	rsOpts := []redsync.Option{
 		redsync.WithExpiry(opt.TTL),
-		redsync.WithTries(opt.RetryCount),
-		redsync.WithRetryDelayFunc(func(tries int) time.Duration {
-			jitter := time.Duration(rand.Int63n(int64(opt.RetryDelay / 2)))
-			return opt.RetryDelay + jitter
-		}),
+		redsync.WithRetryDelayFunc(retryDelayFunc(opt.RetryDelay)),
 	}
 
-	mu := c.rs.NewMutex(name, rsOpts...)
 	return &redisLock{
-		mu:  mu,
-		opt: opt,
-		rs:  c.rs,
+		name:   name,
+		opt:    opt,
+		client: c,
+		rsOpts: rsOpts,
+	}
+}
+
+// retryDelayFunc returns the wait before the given retry. A non-positive
+// RetryDelay means "no wait"; jitter is only drawn from a positive range,
+// which keeps rand.Int63n from panicking on 0 or 1ns delays.
+func retryDelayFunc(delay time.Duration) func(tries int) time.Duration {
+	return func(int) time.Duration {
+		if delay <= 0 {
+			return 0
+		}
+		jitter := time.Duration(0)
+		if half := delay / 2; half > 0 {
+			jitter = time.Duration(rand.Int63n(int64(half)))
+		}
+		return delay + min(jitter, time.Duration(1<<63-1)-delay)
 	}
 }
 
 // Close releases the underlying Redis connection pool.
+//
+// Watchdogs of locks created by this client stop as soon as Close is called,
+// so locks are no longer renewed from that moment. Release every lock before
+// closing the client; keys of locks that are still held expire by TTL.
 func (c *redisClient) Close() error {
-	if c.closer != nil {
-		return c.closer.Close()
-	}
-	return nil
+	c.closeOnce.Do(func() {
+		c.cancelCtx()
+		c.closeErr = c.closer.Close()
+	})
+	return c.closeErr
+}
+
+// A canceled SET may already have reached Redis. The cleanup always compares
+// this attempt's unique token and never delays the caller past its deadline.
+func discard(mu redisMutex, pending <-chan error) {
+	go func() {
+		if pending != nil {
+			<-pending
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		_, _ = mu.UnlockContext(ctx)
+	}()
 }
 
 type redisMutex interface {
-	Name() string
 	LockContext(ctx context.Context) error
 	UnlockContext(ctx context.Context) (bool, error)
 	ExtendContext(ctx context.Context) (bool, error)
 }
 
-// redisLock implements Lock using a redsync.Mutex.
-type redisLock struct {
-	muMu sync.Mutex       // protects mu and wd fields
-	mu   redisMutex       // underlying redsync lock instance
-	wd   *watchdog        // non-nil when auto-renewal is active
-	opt  LockOption       // options supplied at creation time
-	rs   *redsync.Redsync // used by TryAcquire to create a temporary instance
+// isContention reports whether err is redsync's "another holder has the
+// lock" outcome, as opposed to a failure to talk to Redis.
+func isContention(err error) bool {
+	var taken *redsync.ErrTaken
+	return errors.As(err, &taken) || errors.Is(err, redsync.ErrFailed)
 }
 
-// startWatchdog starts the watchdog goroutine if EnableWatchdog is true.
-// Must be called with muMu held.
-func (l *redisLock) startWatchdog() {
-	if !l.opt.EnableWatchdog {
-		return
-	}
-	// Stop an existing watchdog if Acquire is called again without Release.
-	if l.wd != nil {
-		l.wd.Stop()
-		l.wd = nil
-	}
-	interval := watchdogInterval(l.opt.TTL)
-	l.wd = newWatchdog(interval, func() error {
-		return l.Renew(context.Background())
-	}, func(format string, args ...any) {
-		logger.Warn(fmt.Sprintf(format, args...))
-	})
+// redisLock implements Lock using a redsync.Mutex.
+type redisLock struct {
+	name   string     // immutable, returned by Name
+	opt    LockOption // options supplied at creation time
+	client *redisClient
+	rsOpts []redsync.Option
+
+	stateMu   sync.Mutex // protects lease and acquiring; never held across I/O or waits
+	lease     *lease     // non-nil while an acquisition cycle is unfinished
+	acquiring bool       // an Acquire or TryAcquire call is in flight
+}
+
+// lease is one acquisition cycle. Its mutex carries a token that no other
+// lease or holder shares, so a stale goroutine can never act on a newer cycle.
+type lease struct {
+	mu redisMutex
+
+	// gate serialises renewals. redsync.Mutex updates its validity while
+	// extending and must not be extended concurrently.
+	gate chan struct{}
+
+	// stopCtx cancels the watchdog and prevents new manual renewals.
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	wdDone     chan struct{}
 }
 
 // Acquire blocks until the lock is obtained or ctx is done.
+//
+// Returns ErrNotAcquired if this Lock object still has an unfinished
+// acquisition cycle (held, or another Acquire is in progress).
 func (l *redisLock) Acquire(ctx context.Context) error {
-	l.muMu.Lock()
-	mu := l.mu
-	l.muMu.Unlock()
-
-	if err := mu.LockContext(ctx); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return ErrNotAcquired
-	}
-
-	l.muMu.Lock()
-	l.startWatchdog()
-	l.muMu.Unlock()
-
-	return nil
+	return l.acquire(ctx, max(1, l.opt.RetryCount))
 }
 
 // TryAcquire attempts to obtain the lock without blocking.
 //
-// A temporary redsync.Mutex with tries=1 is used so that exactly one
-// attempt is made. On success the internal mu is replaced with the
-// temporary instance because the lock token (random value) is stored
-// inside the redsync.Mutex; subsequent Release/Renew calls must use the
-// same token to satisfy the anti-deletion guarantee.
+// It uses the same per-cycle mutex as Acquire with a single try, so it never
+// changes the retry budget of later Acquire calls on this object.
 func (l *redisLock) TryAcquire(ctx context.Context) error {
-	tempMu := l.rs.NewMutex(l.mu.Name(),
-		redsync.WithTries(1),
-		redsync.WithExpiry(l.opt.TTL),
-	)
+	return l.acquire(ctx, 1)
+}
 
-	if err := tempMu.LockContext(ctx); err != nil {
+func (l *redisLock) acquire(ctx context.Context, tries int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// A finished context must not issue any command: with a warm pool the
+	// write could otherwise succeed and hand out a lock nobody asked for.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if l.client.ctx.Err() != nil {
+		return redis.ErrClosed
+	}
+	if !l.beginCycle() {
 		return ErrNotAcquired
 	}
+	defer l.endCycle()
 
-	// Replace mu atomically so future Release/Renew use the new token.
-	l.muMu.Lock()
-	l.mu = tempMu
-	l.startWatchdog()
-	l.muMu.Unlock()
-
-	return nil
-}
-
-// Release releases the lock.
-func (l *redisLock) Release(ctx context.Context) error {
-	l.muMu.Lock()
-	wd := l.wd
-	l.wd = nil
-	mu := l.mu
-	l.muMu.Unlock()
-
-	if wd != nil {
-		wd.Stop()
-	}
-
-	ok, err := mu.UnlockContext(ctx)
+	mu, err := l.newMutex(tries)
 	if err != nil {
-		var takenErr *redsync.ErrTaken
-		if errors.Is(err, redsync.ErrLockAlreadyExpired) || errors.As(err, &takenErr) {
-			return ErrLockExpired
-		}
 		return err
 	}
-	if !ok {
-		return ErrLockExpired
-	}
-	return nil
-}
 
-// Renew resets the lock TTL back to its initial value.
-func (l *redisLock) Renew(ctx context.Context) error {
-	l.muMu.Lock()
-	mu := l.mu
-	l.muMu.Unlock()
+	// The attempt runs separately so that Acquire can return at the caller's
+	// deadline even while a SET NX is still waiting for Redis.
+	res := make(chan error, 1)
+	go func() { res <- mu.LockContext(ctx) }()
 
-	ok, err := mu.ExtendContext(ctx)
-	if err != nil {
-		var takenErr *redsync.ErrTaken
-		if errors.Is(err, redsync.ErrExtendFailed) || errors.As(err, &takenErr) {
-			return ErrLockExpired
+	select {
+	case err := <-res:
+		if cause := checkedResult(ctx, nil); cause != nil {
+			discard(mu, nil)
+			return cause
 		}
-		return err
+		if err != nil {
+			return l.acquireError(ctx, err)
+		}
+		if l.client.ctx.Err() != nil {
+			discard(mu, nil)
+			return redis.ErrClosed
+		}
+		l.adopt(mu)
+		return nil
+	case <-ctx.Done():
+		discard(mu, res)
+		return ctx.Err()
 	}
-	if !ok {
-		return ErrLockExpired
+}
+
+// acquireError maps a failed attempt to the package's error contract:
+// the caller's context error first, then real contention, then the backend
+// failure with its error chain intact.
+func (l *redisLock) acquireError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	return nil
+	if isContention(err) {
+		return ErrNotAcquired
+	}
+	return fmt.Errorf("lock: acquire %q: %w", l.name, err)
 }
 
-// Name returns the lock's name.
-func (l *redisLock) Name() string {
-	l.muMu.Lock()
-	defer l.muMu.Unlock()
-	return l.mu.Name()
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// watchdog – automatic lock renewal
-// ─────────────────────────────────────────────────────────────────────────────
-
-// watchdog automatically renews a lock at a fixed interval.
-type watchdog struct {
-	stop chan struct{}
-	done chan struct{}
-}
-
-// newWatchdog starts a background goroutine that calls renewFn every interval.
+// newMutex creates the token-bound mutex of one acquisition cycle.
 //
-// logFn is used to report renewal failures. Renewal failures do not stop
-// the goroutine; the next tick will retry. The goroutine exits when Stop
-// is called.
-func newWatchdog(interval time.Duration, renewFn func() error, logFn func(string, ...any)) *watchdog {
-	w := &watchdog{
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+// The token is generated here and pinned with WithValue so that the key can
+// be released by token even when the acquisition never reports success.
+func (l *redisLock) newMutex(tries int) (redisMutex, error) {
+	token, err := newToken()
+	if err != nil {
+		return nil, fmt.Errorf("lock: generate token for %q: %w", l.name, err)
 	}
-	go func() {
-		for {
-			select {
-			case <-w.stop:
-				close(w.done)
+	opts := make([]redsync.Option, 0, len(l.rsOpts)+3)
+	opts = append(opts, l.rsOpts...)
+	opts = append(opts,
+		redsync.WithTries(tries),
+		redsync.WithValue(token),
+		redsync.WithGenValueFunc(func() (string, error) { return token, nil }),
+	)
+	return l.client.rs.NewMutex(l.name, opts...), nil
+}
+
+func newToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := cryptorand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Acquisition cycle
+// ─────────────────────────────────────────────────────────────────────────────
+
+// beginCycle reserves the object for one acquisition. It fails when the
+// object already holds a lease or another acquisition is in flight.
+func (l *redisLock) beginCycle() bool {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
+	if l.lease != nil || l.acquiring {
+		return false
+	}
+	l.acquiring = true
+	return true
+}
+
+func (l *redisLock) endCycle() {
+	l.stateMu.Lock()
+	l.acquiring = false
+	l.stateMu.Unlock()
+}
+
+// adopt installs mu as the current lease and starts its watchdog. It runs
+// with acquiring set, so no other acquisition can observe a half-built lease.
+func (l *redisLock) adopt(mu redisMutex) *lease {
+	stopCtx, stopCancel := context.WithCancel(l.client.ctx)
+	ls := &lease{mu: mu, gate: make(chan struct{}, 1), stopCtx: stopCtx, stopCancel: stopCancel}
+	l.stateMu.Lock()
+	if l.opt.EnableWatchdog {
+		ls.wdDone = make(chan struct{})
+	}
+	l.lease = ls
+	l.stateMu.Unlock()
+
+	if ls.wdDone != nil {
+		go l.runWatchdog(ls)
+	}
+	return ls
+}
+
+// currentLease returns the lease a Renew or Release call belongs to.
+func (l *redisLock) currentLease() *lease {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
+	return l.lease
+}
+
+// finishCycle ends ls if it is still the current lease.
+func (l *redisLock) finishCycle(ls *lease) {
+	l.stateMu.Lock()
+	if l.lease == ls {
+		l.lease = nil
+	}
+	l.stateMu.Unlock()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Release / Renew
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Release cancels the renewal loop, then waits for the lease gate with the
+// caller's deadline. On transport failure the caller may retry Release.
+func (l *redisLock) Release(ctx context.Context) error {
+	ls := l.currentLease()
+	if ls == nil {
+		return ErrLockExpired
+	}
+	ls.stopCancel()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ls.enter(ctx); err != nil {
+		return err
+	}
+	defer ls.leave()
+	ok, err := ls.mu.UnlockContext(ctx)
+	var taken *redsync.ErrTaken
+	if errors.Is(err, redsync.ErrLockAlreadyExpired) || errors.As(err, &taken) || (!ok && err == nil) {
+		err = ErrLockExpired
+	}
+	if err == nil || errors.Is(err, ErrLockExpired) {
+		// The reply is definitive. A racing cancellation must not turn a
+		// completed cycle into an instruction to retry this release.
+		l.finishCycle(ls)
+		return err
+	}
+	return checkedResult(ctx, err)
+}
+
+func (ls *lease) enter(ctx context.Context) error {
+	select {
+	case ls.gate <- struct{}{}:
+		if err := checkedResult(ctx, nil); err != nil {
+			ls.leave()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (ls *lease) leave() { <-ls.gate }
+
+func (l *redisLock) Renew(ctx context.Context) error {
+	ls := l.currentLease()
+	if ls == nil {
+		return ErrLockExpired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err, _ := ls.renew(ctx)
+	return err
+}
+
+func (ls *lease) renew(ctx context.Context) (error, bool) {
+	if err := ls.enter(ctx); err != nil {
+		return err, false
+	}
+	defer ls.leave()
+	if ls.stopCtx.Err() != nil {
+		return ErrLockExpired, true
+	}
+	ok, err := ls.mu.ExtendContext(ctx)
+	var taken *redsync.ErrTaken
+	if errors.Is(err, redsync.ErrExtendFailed) || errors.Is(err, redsync.ErrLockAlreadyExpired) || errors.As(err, &taken) || (!ok && err == nil) {
+		ls.stopCancel()
+		return ErrLockExpired, true
+	}
+	if err != nil {
+		if timed, ok := ls.mu.(interface{ Until() time.Time }); ok && !time.Now().Before(timed.Until()) {
+			ls.stopCancel()
+			return checkedResult(ctx, err), true
+		}
+	}
+	return checkedResult(ctx, err), false
+}
+
+func (l *redisLock) Name() string { return l.name }
+
+// Each watchdog captures a single lease. Client.Close and Release both
+// cancel its context, including an in-flight extension.
+func (l *redisLock) runWatchdog(ls *lease) {
+	defer close(ls.wdDone)
+	interval := watchdogInterval(l.opt.TTL)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ls.stopCtx.Done():
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(ls.stopCtx, interval)
+			err, lost := ls.renew(ctx)
+			cancel()
+			if lost {
+				logger.Warn(fmt.Sprintf("lock watchdog: lease lost: name=%s err=%v", l.name, err))
 				return
-			case <-time.After(interval):
-				if err := renewFn(); err != nil {
-					logFn("lock watchdog: renew failed: %v", err)
-					// Do not exit; attempt again on the next tick.
-				}
+			}
+			if err != nil && ls.stopCtx.Err() == nil {
+				logger.Warn(fmt.Sprintf("lock watchdog: renew failed: name=%s err=%v", l.name, err))
 			}
 		}
-	}()
-	return w
+	}
 }
 
-func watchdogInterval(ttl time.Duration) time.Duration {
-	interval := ttl / 3
-	if interval > 0 {
-		return interval
-	}
+func watchdogInterval(ttl time.Duration) time.Duration { return max(time.Millisecond, ttl/3) }
 
-	interval = ttl / 2
-	if interval > 0 {
-		return interval
-	}
-
-	if ttl > 0 {
-		return ttl
-	}
-
-	return time.Millisecond
-}
-
-// Stop halts the renewal goroutine and waits for it to exit completely.
-func (w *watchdog) Stop() {
-	close(w.stop)
-	<-w.done
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Standalone Redis client (single-node, for development and demo use)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -396,7 +579,7 @@ func (w *watchdog) Stop() {
 // not available. For production use, prefer NewRedisClient with a Redis
 // Cluster.
 type StandaloneRedisOption struct {
-	// Addr is the Redis server address, e.g. "localhost:6379".
+	// Addr is the Redis server address, e.g. os.Getenv("REDIS_ADDR").
 	Addr string
 
 	// Username is the Redis ACL username. Leave empty to use password-only auth.
@@ -434,15 +617,12 @@ func NewStandaloneRedisClient(opt StandaloneRedisOption) (Client, error) {
 	// Validate connectivity with a bounded timeout.
 	checkCtx, cancel := context.WithTimeout(context.Background(), redisOpt.DialTimeout)
 	defer cancel()
-	if err := rdb.Ping(checkCtx).Err(); err != nil {
+	if err := checkedResult(checkCtx, rdb.Ping(checkCtx).Err()); err != nil {
 		_ = rdb.Close()
 		return nil, fmt.Errorf("lock: redis unreachable: %w", err)
 	}
 
-	pool := goredis.NewPool(rdb)
-	rs := redsync.New(pool)
-
-	return &redisClient{rs: rs, closer: rdb}, nil
+	return newRedisClient(rdb), nil
 }
 
 func newStandaloneOptions(opt StandaloneRedisOption) (*redis.Options, error) {
@@ -471,5 +651,7 @@ func newStandaloneOptions(opt StandaloneRedisOption) (*redis.Options, error) {
 		DialTimeout:  opt.DialTimeout,
 		ReadTimeout:  opt.ReadTimeout,
 		WriteTimeout: opt.WriteTimeout,
+		// See newClusterOptions.
+		ContextTimeoutEnabled: true,
 	}, nil
 }

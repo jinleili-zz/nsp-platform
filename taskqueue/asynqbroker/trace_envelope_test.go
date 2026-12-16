@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jinleili-zz/nsp-platform/logger"
 	"github.com/jinleili-zz/nsp-platform/taskqueue"
@@ -434,5 +435,267 @@ func TestInjectTraceFromMetadata_SampledMissing(t *testing.T) {
 	}
 	if !tc.Sampled {
 		t.Error("expected Sampled=true when sampled key is missing (default)")
+	}
+}
+
+func TestUnwrapEnvelope_NullAndEmptyPayload(t *testing.T) {
+	tc := &trace.TraceContext{
+		TraceID: "4bf92f3577b34da6a3ce929d0e0e4736",
+		SpanId:  "00f067aa0ba902b7",
+		Sampled: true,
+	}
+	traceCtx := trace.ContextWithTrace(context.Background(), tc)
+
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		payload   []byte
+		reply     *taskqueue.ReplySpec
+		metadata  map[string]string
+		wantNil   bool
+		wantEmpty bool
+	}{
+		{
+			name:     "nil payload with reply and metadata",
+			ctx:      context.Background(),
+			payload:  nil,
+			reply:    &taskqueue.ReplySpec{Queue: "reply"},
+			metadata: map[string]string{"id": "1"},
+			wantNil:  true,
+		},
+		{
+			name:    "nil payload with trace only",
+			ctx:     traceCtx,
+			payload: nil,
+			wantNil: true,
+		},
+		{
+			name:      "empty payload with reply and metadata",
+			ctx:       context.Background(),
+			payload:   []byte{},
+			reply:     &taskqueue.ReplySpec{Queue: "reply"},
+			metadata:  map[string]string{"id": "1"},
+			wantEmpty: true,
+		},
+		{
+			name:    "normal payload with reply only",
+			ctx:     context.Background(),
+			payload: []byte(`{"a":1}`),
+			reply:   &taskqueue.ReplySpec{Queue: "reply"},
+		},
+		{
+			name:     "normal payload with metadata only",
+			ctx:      context.Background(),
+			payload:  []byte(`{"a":1}`),
+			metadata: map[string]string{"tenant": "acme"},
+		},
+		{
+			name:    "normal payload with trace only",
+			ctx:     traceCtx,
+			payload: []byte(`{"a":1}`),
+		},
+		{
+			name:     "non-json payload with reply and metadata",
+			ctx:      context.Background(),
+			payload:  []byte("plain-text"),
+			reply:    &taskqueue.ReplySpec{Queue: "reply"},
+			metadata: map[string]string{"id": "1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wrapped := wrapWithTrace(tt.ctx, tt.payload, tt.reply, tt.metadata)
+			payload, traceMeta, reply, meta := unwrapEnvelope(wrapped)
+
+			if tt.wantNil && payload != nil {
+				t.Fatalf("expected nil payload, got %q", payload)
+			}
+			if tt.wantEmpty && (payload == nil || len(payload) != 0) {
+				t.Fatalf("expected non-nil empty payload, got %#v", payload)
+			}
+			if !tt.wantNil && !tt.wantEmpty && string(payload) != string(tt.payload) {
+				t.Fatalf("payload = %q, want %q", payload, tt.payload)
+			}
+			if tt.reply == nil && reply != nil {
+				t.Fatalf("expected nil reply, got %#v", reply)
+			}
+			if tt.reply != nil && (reply == nil || reply.Queue != tt.reply.Queue) {
+				t.Fatalf("reply = %#v, want %#v", reply, tt.reply)
+			}
+			if len(tt.metadata) == 0 && len(meta) != 0 {
+				t.Fatalf("expected empty metadata, got %#v", meta)
+			}
+			for k, v := range tt.metadata {
+				if meta[k] != v {
+					t.Fatalf("metadata[%q] = %q, want %q", k, meta[k], v)
+				}
+			}
+			if tt.ctx == traceCtx {
+				if traceMeta["trace_id"] != tc.TraceID || traceMeta["span_id"] != tc.SpanId {
+					t.Fatalf("unexpected trace metadata: %#v", traceMeta)
+				}
+			} else if traceMeta != nil {
+				t.Fatalf("expected nil trace metadata, got %#v", traceMeta)
+			}
+		})
+	}
+}
+
+func TestUnwrapEnvelope_ExplicitNullPayload(t *testing.T) {
+	raw := []byte(`{"_v":1,"_smpl":false,"_rto":{"Queue":"reply"},"_meta":{"id":"1"},"payload":null}`)
+	payload, traceMeta, reply, meta := unwrapEnvelope(raw)
+	if payload != nil {
+		t.Fatalf("expected nil payload for explicit null, got %q", payload)
+	}
+	if traceMeta != nil {
+		t.Fatalf("expected nil trace metadata, got %#v", traceMeta)
+	}
+	if reply == nil || reply.Queue != "reply" {
+		t.Fatalf("unexpected reply: %#v", reply)
+	}
+	if meta["id"] != "1" {
+		t.Fatalf("unexpected metadata: %#v", meta)
+	}
+}
+
+func TestUnwrapEnvelope_MissingOrInvalidRequiredFieldsStayLegacy(t *testing.T) {
+	cases := map[string][]byte{
+		"missing payload":     []byte(`{"_v":1,"_smpl":true,"_rto":{"Queue":"reply"},"_meta":{"id":"1"}}`),
+		"missing sampled":     []byte(`{"_v":1,"_rto":{"Queue":"reply"},"payload":null}`),
+		"null version":        []byte(`{"_v":null,"_smpl":true,"payload":null}`),
+		"null sampled":        []byte(`{"_v":1,"_smpl":null,"payload":null}`),
+		"unsupported version": []byte(`{"_v":2,"_smpl":true,"payload":null}`),
+		"invalid base64":      []byte(`{"_v":1,"_smpl":true,"payload":"!!!not-base64!!!"}`),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			payload, traceMeta, reply, meta := unwrapEnvelope(raw)
+			if string(payload) != string(raw) {
+				t.Fatalf("expected legacy passthrough, got %q", payload)
+			}
+			if traceMeta != nil || reply != nil || len(meta) != 0 {
+				t.Fatalf("expected empty envelope fields, got trace=%v reply=%v meta=%v", traceMeta, reply, meta)
+			}
+		})
+	}
+}
+
+func TestConsumerAndInspectorSeeSameUnwrappedPayload(t *testing.T) {
+	_, opt := newMiniredis(t)
+	broker := NewBroker(opt)
+	t.Cleanup(func() { _ = broker.Close() })
+	inspector := newInspectorForTest(t, opt)
+
+	type observed struct {
+		payload []byte
+		reply   *taskqueue.ReplySpec
+		meta    map[string]string
+		traceID string
+	}
+	seen := make(chan observed, 2)
+
+	consumer := NewConsumer(opt, ConsumerConfig{
+		Concurrency: 1,
+		Queues:      map[string]int{"q": 1},
+		Logger:      noopAsynqLogger{},
+	})
+	consumer.Handle("job", func(ctx context.Context, task *taskqueue.Task) error {
+		got := observed{payload: task.Payload, reply: task.Reply, meta: task.Metadata}
+		if tc, ok := trace.TraceFromContext(ctx); ok && tc != nil {
+			got.traceID = tc.TraceID
+		}
+		seen <- got
+		return nil
+	})
+
+	traceCtx := trace.ContextWithTrace(context.Background(), &trace.TraceContext{
+		TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SpanId:  "bbbbbbbbbbbbbbbb",
+		Sampled: true,
+	})
+
+	payloads := [][]byte{nil, {}}
+	for _, payload := range payloads {
+		info, err := broker.Publish(traceCtx, &taskqueue.Task{
+			Type:     "job",
+			Payload:  payload,
+			Queue:    "q",
+			Reply:    &taskqueue.ReplySpec{Queue: "reply-q"},
+			Metadata: map[string]string{"tenant": "acme"},
+		})
+		if err != nil {
+			t.Fatalf("Publish() error = %v", err)
+		}
+
+		detail := waitForTaskState(t, inspector, "q", info.BrokerTaskID, taskqueue.TaskStatePending)
+		if payload == nil && detail.Payload != nil {
+			t.Fatalf("Inspector payload = %q, want nil", detail.Payload)
+		}
+		if payload != nil && (detail.Payload == nil || len(detail.Payload) != 0) {
+			t.Fatalf("Inspector payload = %#v, want non-nil empty", detail.Payload)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- consumer.Start(ctx) }()
+	t.Cleanup(func() {
+		_ = consumer.Stop()
+		cancel()
+		<-started
+	})
+
+	gotByPayload := make(map[bool]observed, 2)
+	for range payloads {
+		select {
+		case got := <-seen:
+			gotByPayload[got.payload == nil] = got
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for consumed task")
+		}
+	}
+
+	for _, payload := range payloads {
+		got, ok := gotByPayload[payload == nil]
+		if !ok {
+			t.Fatalf("missing consumed task for nil=%v", payload == nil)
+		}
+		if payload == nil && got.payload != nil {
+			t.Fatalf("Consumer payload = %q, want nil", got.payload)
+		}
+		if payload != nil && (got.payload == nil || len(got.payload) != 0) {
+			t.Fatalf("Consumer payload = %#v, want non-nil empty", got.payload)
+		}
+		if got.reply == nil || got.reply.Queue != "reply-q" || got.meta["tenant"] != "acme" {
+			t.Fatalf("Consumer reply/meta mismatch: %#v / %#v", got.reply, got.meta)
+		}
+		if got.traceID != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+			t.Fatalf("Consumer trace_id = %q", got.traceID)
+		}
+	}
+}
+
+func TestRawObjectsResemblingEnvelopes(t *testing.T) {
+	for _, raw := range []string{
+		`{"_v":1,"_smpl":false,"payload":null,"result":"important"}`,
+		`{"_v":1,"_smpl":false,"payload":null}`,
+		`{"_v":1,"_smpl":false,"_meta":{"k":"v"},"payload":null,"result":"important"}`,
+	} {
+		payload, traceMeta, reply, meta := unwrapEnvelope([]byte(raw))
+		if string(payload) != raw || traceMeta != nil || reply != nil || len(meta) != 0 {
+			t.Fatalf("legacy object was decoded as an envelope: %s", raw)
+		}
+	}
+	for _, raw := range []string{
+		`{"_v":1,"_smpl":false,"_meta":{"k":"v"},"payload":null}`,
+		`{"_v":1,"_smpl":true,"_rto":{"Queue":"reply"},"payload":"YWJj"}`,
+	} {
+		wire := wrapWithTrace(context.Background(), []byte(raw), nil, nil)
+		payload, traceMeta, reply, meta := unwrapEnvelope(wire)
+		if string(payload) != raw || traceMeta != nil || reply != nil || len(meta) != 0 {
+			t.Fatalf("raw object did not survive publish: %s", raw)
+		}
 	}
 }

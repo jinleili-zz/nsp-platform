@@ -1,6 +1,6 @@
 # NSP Platform 开发者总览
 
-> 模块路径：`github.com/paic/nsp-common`
+> 模块路径：`github.com/jinleili-zz/nsp-platform`
 > Go 版本：1.24+
 
 本文档覆盖跨模块的核心内容：架构总览、快速接入、中间件链与请求生命周期、FAQ 与故障排查。
@@ -28,7 +28,7 @@
 └───────────────────────┬─────────────────────────────┘
                         │ import
 ┌───────────────────────▼─────────────────────────────┐
-│              nsp-common（公共基础库）                  │
+│              nsp-platform（公共基础库）                │
 │                                                     │
 │  ┌─────────┐  ┌──────┐  ┌──────┐  ┌────────┐      │
 │  │ logger  │  │trace │  │ auth │  │ config │      │
@@ -71,9 +71,9 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/auth"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func main() {
@@ -129,7 +129,7 @@ func main() {
 r := gin.New()
 r.Use(middleware.GinRecovery())               // 1. 捕获 panic，防止服务崩溃
 r.Use(trace.TraceMiddleware(instanceId))      // 2. 注入 trace_id / span_id
-r.Use(logger.AccessLogMiddleware())           // 3. 记录访问日志（需 trace 先注入）
+r.Use(middleware.GinLogger())                 // 3. 记录访问日志（需 trace 先注入）
 r.Use(auth.AKSKAuthMiddleware(verifier, opt)) // 4. 验证 AK/SK 签名
 // Handler 接收到完整的请求上下文
 ```
@@ -150,7 +150,7 @@ HTTP 请求
     │ logger.ContextWithSpanID(ctx, tc.SpanId)
     │ 响应头写入 X-B3-TraceId / X-Request-Id
     ▼
-[AccessLogMiddleware]
+[GinLogger]
     │ 从 ctx 读取 trace_id / span_id 写入访问日志
     ▼
 [AKSKAuthMiddleware]

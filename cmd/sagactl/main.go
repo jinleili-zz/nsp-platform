@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -403,22 +404,9 @@ func summarizeJSON(raw []byte, limit int) string {
 	if len(raw) == 0 {
 		return "-"
 	}
-	var compact strings.Builder
-	if err := jsonCompact(&compact, raw); err == nil {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err == nil {
 		return truncateText(compact.String(), limit)
 	}
 	return truncateText(string(raw), limit)
-}
-
-func jsonCompact(dst *strings.Builder, raw []byte) error {
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return err
-	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	dst.Write(encoded)
-	return nil
 }

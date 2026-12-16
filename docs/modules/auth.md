@@ -1,6 +1,6 @@
 # Auth 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/auth`
+> 包路径：`github.com/jinleili-zz/nsp-platform/auth`
 
 ## 功能说明
 
@@ -13,6 +13,8 @@ Auth 模块解决以下问题：
 - **API 访问限制**：按凭证配置允许的路径前缀（`AllowedPaths`），未配置则允许全部
 
 ---
+
+在 [示例服务](../../examples/server/main.go) 中，依次注册 GinRecovery、TraceMiddleware、GinLogger、AKSKAuthMiddleware。
 
 ## 核心接口
 
@@ -111,7 +113,7 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -133,11 +135,12 @@ func main() {
 
     // 2. 初始化 Nonce 存储（生产环境建议使用 Redis）
     nonceStore := auth.NewMemoryNonceStore()
+    defer nonceStore.Stop()
 
     // 3. 创建验证器（使用默认配置）
     verifier := auth.NewVerifier(credStore, nonceStore, nil)
 
-    // 4. 配置 Gin 中间件
+    // 4. 这里只展示鉴权。完整的中间件顺序见 examples/server/main.go。
     router := gin.New()
     router.Use(auth.AKSKAuthMiddleware(verifier, &auth.MiddlewareOption{
         // 豁免健康检查和 Prometheus 指标接口
@@ -173,7 +176,7 @@ import (
     "net/http"
     "strings"
 
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -231,7 +234,7 @@ import (
     "net/http"
 
     "github.com/go-resty/resty/v2"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -299,9 +302,9 @@ signature = hex(HMAC-SHA256(SecretKey, StringToSign))
 ```go
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/auth"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func orderHandler(c *gin.Context) {

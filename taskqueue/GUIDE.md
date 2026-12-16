@@ -36,12 +36,12 @@ type Task struct {
 
 使用原则：
 
-- `Payload` 直接放业务 JSON
+- `Payload` 直接放业务 JSON；`nil`、空字节切片 `[]byte{}` 与普通字节均可正常封装和解包
 - `Queue` 由业务自己决定
 - `Reply` 为 `nil` 时表示 producer 不指定回复队列，由 consumer 按业务约定自行选择回复队列
 - `Priority` 是保留字段，不会自动映射成队列
-- `Timeout` 零值表示未设置，正值限制任务执行时间
-- `MaxRetry` 为 `nil` 表示未设置，`ptr(0)` 表示不重试，负值会被钳制为 0
+- `Timeout` 零值表示未设置（继承 `BrokerConfig.DefaultTimeout`），最终生效的正值会按秒向上取整并输出 warn 日志
+- `MaxRetry` 为 `nil` 表示未设置，`ptr(0)` 表示不重试（首次出错即归档），负值会被钳制为 0
 
 ## 发布任务
 
@@ -123,19 +123,36 @@ consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) er
 
 `Task` 上可以 per-task 覆盖：
 
-- `Task.Timeout`：正值覆盖 Broker 默认
+- `Task.Timeout`：正值覆盖 Broker 默认；零值（或负值）继承 Broker 默认
 - `Task.MaxRetry`：非 `nil` 覆盖 Broker 默认
 
 优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次 / 30min）`
 
+### 超时精度与取整规则
+
+asynq v0.26.0 在入队时以整数秒存储 `Timeout`（`int64(timeout.Seconds())`），若直接传入亚秒时长会被截断为 `0`，进而退回 asynq 内置的 30 分钟默认超时。为避免这一偏差，`Broker.Publish` 会对**最终生效的正值时长**统一处理：
+
+- **按秒向上取整**：`500ms -> 1s`、`1.5s -> 2s`；恰好为整秒时不做调整。
+- **Warn 日志**：发生向上取整或上限钳制时，输出 `task timeout rounded up to whole seconds`（包含 `original` 与 `effective` 字段）。
+- **零值继承**：`Task.Timeout == 0` 时继承 `BrokerConfig.DefaultTimeout`；两者都为 `0` 时不传 `asynq.Timeout`，使用 asynq 默认 `30min`。
+- **防溢出**：超过 `time.Duration` 可表达的最大整秒数（`9223372036s`）时，钳制到该最大值，避免 asynq 计算 deadline 时 `time.Duration(seconds) * time.Second` 溢出为负数。
+- **实际 deadline**：handler 中 `ctx.Deadline()` 从 worker 开始执行该任务时起算，因此 `time.Until(deadline)` 会略小于取整后的秒数（扣除出队与调度耗时），但不会退回 30 分钟或被截短。
+
 ## 限流（Rate Limiting）
 
-对应 asynq [Rate Limiting wiki](https://github.com/hibiken/asynq/wiki/Rate-Limiting)。`ConsumerConfig` 暴露两个字段支持"任务处理限流"：
+对应 asynq [Rate Limiting wiki](https://github.com/hibiken/asynq/wiki/Rate-Limiting)。`ConsumerConfig` 原样透传 asynq 的两个字段支持"任务处理限流"，适配层不会另行投递新消息或改变 asynq 原生重试状态机：
 
-- `IsFailure func(error) bool`：判断 handler 返回的 error 是否算"失败"。返回 `false` 时任务**仍会重试，但 `retried` 计数不递增**，因而不会因重试次数耗尽被归档（进死信）。限流是"暂时拒绝"，不应算失败、不应被丢弃。零值 `nil` 时使用 asynq 默认（所有 error 都算失败）。
-- `RetryDelayFunc asynq.RetryDelayFunc`：决定失败任务下次重试的延迟。零值 `nil` 时使用 asynq 默认的指数退避；可结合自定义 error 按需精确调度。
+- `IsFailure func(error) bool`：判断 handler 返回的 error 是否消耗一次重试预算。**前提是当前仍有剩余重试预算（`task.Retried < task.MaxRetry`）**：
+  - 返回 `false`：任务进入 `retry` 等待再次执行，但 `retried` 计数**不递增**（不消耗重试预算）。
+  - 返回 `true`：任务进入 `retry`，且 `retried` 计数加 `1`。
+  - **初始预算为零（`MaxRetry=0`）**：首次返回任何 error 都会立即归档（`failed`，`retried=0`），**不会调用 `IsFailure`**。
+  - **最后一次尝试 / 预算刚好耗尽（`task.Retried >= task.MaxRetry`）**：asynq 优先判断预算耗尽并直接归档，**不会调用 `IsFailure`**。例如 `MaxRetry=1` 时，首次普通失败使 `retried` 变为 `1`，第二次（最后一次重试）即使返回限流错误也会直接归档。
+  - 零值 `nil` 时使用 asynq 默认（所有 error 都算失败）。
+- `RetryDelayFunc asynq.RetryDelayFunc`：决定失败任务下次重试的延迟。零值 `nil` 时使用 asynq 默认的指数退避；可结合自定义 error 按需精确调度。到期任务由 asynq forwarder 按 `DelayedTaskCheckInterval`（默认 5s）转回 `pending`。
 
-推荐做法：自定义 `RateLimitError`，在 handler 取不到令牌时返回它，并通过 `IsFailure` 把它排除在"失败"之外、通过 `RetryDelayFunc` 提取 `RetryIn`：
+因此，`IsFailure` 返回 `false` 只能保证"在仍有重试预算时限流不消耗预算"，**不能保证任务永不归档**。如果业务要求限流任务绝不进入死信，应在业务层单独设计延迟调度与幂等处理，而不是依赖 `IsFailure` 或静默改变普通失败的重试语义。
+
+推荐做法：自定义 `RateLimitError`，在 handler 取不到令牌时返回它，并通过 `IsFailure` 把它排除在"消耗预算的失败"之外、通过 `RetryDelayFunc` 提取 `RetryIn`，同时将 `MaxRetry` 设置为合理上限以兜底真实故障：
 
 ```go
 type RateLimitError struct{ RetryIn time.Duration }
@@ -145,7 +162,8 @@ var limiter = rate.NewLimiter(rate.Limit(2), 3) // 2 events/sec, burst 3
 consumer := asynqbroker.NewConsumer(opt, asynqbroker.ConsumerConfig{
     Concurrency: 4,
     Queues:      map[string]int{"mail:high": 1},
-    // 限流 error 不算失败：避免任务因重试耗尽被归档
+    // 有剩余预算时，限流 error 不消耗 retried 计数；
+    // 注意：MaxRetry=0 或最后一次尝试预算耗尽时，asynq 仍会直接归档。
     IsFailure: func(err error) bool { return !IsRateLimitError(err) },
     // 按 RateLimitError.RetryIn 精确重试
     RetryDelayFunc: func(n int, err error, t *asynq.Task) time.Duration {
@@ -195,6 +213,13 @@ asynq 适配层会在需要时自动封装内部 envelope：
 
 handler 拿到的 `task.Payload` 已经是业务原文，不需要自己解 `_v/_tid/_meta/_rto`。
 
+envelope 对空载荷与旧消息的兼容约定：
+
+- 当 `Task.Payload == nil` 时，envelope 中编码为 `"payload": null`；解包（包括 `Consumer` 与 `Inspector` 的 `TaskDetail.Payload`）会还原为 `nil`，同时保留 `Reply`、`Metadata` 和 trace。
+- 当 `Task.Payload` 为 `[]byte{}` 时，解包还原为空字节切片（长度 `0`）。
+- 解包会区分**显式 `null`** 与**缺少 `payload` 字段**：只有同时包含合法 `_v: 1`、非空 `_smpl` 和 `payload` 键的消息才按 envelope 解析；缺少任一必需字段、版本不匹配或格式非法的旧消息/原始 JSON 均原样透传，不会丢失业务数据。
+- 空载荷封套还须包含追踪、回复或元数据中的至少一项，且只允许 v1 已知字段。发布时，若原始业务数据本身能被识别为封套，SDK 会额外封装一层。消费端和 Inspector 只解包一次。已入队且与合法封套完全相同的原始消息无法自动区分。
+
 ## Priority 的现实语义
 
 当前实现里，优先级真正由两部分决定：
@@ -223,7 +248,24 @@ if tr, ok := inspector.(taskqueue.TaskReader); ok {
 }
 ```
 
-`TaskDetail.Payload` 是已解包后的业务 payload。
+`TaskDetail.Payload` 是已解包后的业务 payload（含 `nil` 与空字节切片的还原）。
+
+### Pending 状态口径与全局分页
+
+在 asynq 中，`TaskStatePending` 统一表示"等待执行"，同时包含普通 `pending` 任务和分组中等待聚合的 `aggregating` 任务：
+
+- `GetQueueStats(ctx, queue).Pending` 返回 `pending + aggregating` 总数，与 `ListTasks(ctx, queue, TaskStatePending, opts).Total` 口径一致。
+- `ListTasks` 对 `TaskStatePending` 采用稳定的全局顺序分页：先按入队先后（FIFO）返回普通 `pending` 任务，再按**分组名字典序升序**依次返回各分组内的 `aggregating` 任务（组内按入队秒级时间戳、任务 ID 升序）。
+- 分页按窗口有界读取：只拉取覆盖 `[offset, offset+PageSize)` 的分页数据，之前的来源仅通过计数跳过，不会把所有任务全量载入内存；每页返回条数不超过 `PageSize`（默认 30，范围 `[1, 100]`），且不会修改调用方传入的 `ListOptions`。
+- 对于 `TaskStatePending`，批量删除覆盖普通任务及分组任务。批量归档沿用原有范围，只处理普通 pending 任务。
+
+### 上下文取消与错误传播
+
+- **预取消不执行写操作**：所有 `Inspector` / `TaskReader` / `TaskController` / `QueueController` 方法在调用底层 asynq 命令前都会检查 `ctx.Err()`。调用前已取消的 `ctx` 会直接返回 `context.Canceled`（或 `context.DeadlineExceeded`），不会修改队列。
+- **分阶段检查与不可撤销性**：`ListTasks`（逐分组/分块）、`BatchDeleteTasks(Pending)` 等分阶段操作会在每个可中断阶段前检查 `ctx.Err()`。底层 asynq 批量命令是 Redis 原子脚本，**已经发出的底层命令不承诺撤销**，可能已完成。
+- **不忽略部分失败**：
+  - `ListTasks` 在枚举分组、查询任一分组（错误信息包含队列与分组名）或读取队列统计总数失败时，返回 `nil` 结果与非 `nil` 错误，不会把部分数据或 `Total=0` 当作完整成功结果返回。
+  - `BatchDeleteTasks` / `BatchRunTasks` / `BatchArchiveTasks` 在部分阶段失败或中途取消时，返回**已完成的操作数量**和包装后的错误；调用方可通过 `errors.Is` 判断 `context.Canceled`、`taskqueue.ErrQueueNotFound`、`taskqueue.ErrTaskNotFound` 或底层错误。
 
 ## 示例
 

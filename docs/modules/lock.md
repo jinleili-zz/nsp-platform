@@ -1,6 +1,6 @@
 # Lock 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/lock`
+> 包路径：`github.com/jinleili-zz/nsp-platform/lock`
 
 ## 功能说明
 
@@ -13,6 +13,14 @@ Lock 模块解决以下问题：
 - **Redis Cluster 支持**：生产环境直接对接 Redis 集群
 
 ---
+
+## 租约与并发使用
+
+每个并发调用方应通过 `client.New(name)` 取得独立对象。同一对象同时只能有一个获取过程或一份尚未释放的租约。重复获取返回 `ErrNotAcquired`，即使 Redis 上已过期也应先调用 `Release` 收尾。确认释放或收到 `ErrLockExpired` 后可以串行复用。切勿保留旧的延迟释放操作跨轮调用，公开接口无法区分同一对象上的旧调用方。
+
+- `Acquire` 依照配置尝试，最少一次。`TryAcquire` 只尝试一次，后续 `Acquire` 仍使用原有预算。非正重试间隔表示立即重试。
+- 竞争失败返回 `ErrNotAcquired`。超时或取消可用 `errors.Is` 检查上下文错误。连接、认证和服务端错误保留原始错误链。获取超时后按本次随机令牌尽力清理，若写入结果不明或清理失败，键可能保留到 TTL 到期。
+- 手动续租和 Watchdog 续租串行执行。确认失锁、调用 `Release` 或关闭客户端都会停止自动续租。Redis 已确认释放成功或锁已失效时，即使调用上下文同时取消，仍返回 `nil` 或 `ErrLockExpired`。若超时或 Redis 故障导致释放结果不明，应使用新的限时上下文重试释放。客户端关闭前应先释放锁，关闭本身不会删除持有的键。
 
 ## 核心接口
 
@@ -37,8 +45,8 @@ type Lock interface {
     Acquire(ctx context.Context) error
 
     // TryAcquire 非阻塞尝试获取锁
-    // 立即返回，不重试
-    // 返回 ErrNotAcquired 表示锁被其他节点持有
+    // 仅尝试一次，仍需等待 Redis 响应
+    // 返回 ErrNotAcquired 表示锁竞争或当前对象仍在使用中
     TryAcquire(ctx context.Context) error
 
     // Release 释放锁
@@ -64,8 +72,8 @@ type Lock interface {
 | 字段名 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `TTL` | `time.Duration` | `8s` | 锁自动过期时间 |
-| `RetryCount` | `int` | `32` | Acquire 最大重试次数 |
-| `RetryDelay` | `time.Duration` | `100ms` | 重试基础间隔（实际 = RetryDelay + 随机抖动） |
+| `RetryCount` | `int` | `32` | Acquire 总尝试次数（含首次），耗尽后返回 ErrNotAcquired；TryAcquire 固定仅尝试 1 次 |
+| `RetryDelay` | `time.Duration` | `100ms` | 重试基础间隔（实际 = RetryDelay + 随机抖动，抖动范围 [0, RetryDelay/2)） |
 | `EnableWatchdog` | `bool` | `false` | 启用自动续约（每 TTL/3 续约一次） |
 
 ### RedisOption（Redis Cluster）
@@ -79,19 +87,29 @@ type Lock interface {
 | `DialTimeout` | `time.Duration` | `5s` | 连接超时 |
 | `ReadTimeout` | `time.Duration` | `3s` | 读取超时 |
 | `WriteTimeout` | `time.Duration` | `3s` | 写入超时 |
+| `RouteByLatency` | `bool` | `false` | 读命令路由到最低延迟节点 |
+| `RouteRandomly` | `bool` | `false` | 读命令随机路由到主/从节点以分散读负载；与 `RouteByLatency` 同时开启时后者优先 |
 
 ### StandaloneRedisOption（单节点，仅开发/测试）
 
 | 字段名 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `Addr` | `string` | **必填** | Redis 地址，如 `localhost:6379` |
+| `Addr` | `string` | **必填** | Redis 地址，通过 `REDIS_ADDR` 传入 |
 | `Username` | `string` | `""` | Redis ACL 用户名，空值时退回传统密码认证 |
 | `Password` | `string` | `""` | Redis AUTH 密码 |
 | `PoolSize` | `int` | `10` | 连接池大小 |
+| `DialTimeout` | `time.Duration` | `5s` | 连接超时 |
+| `ReadTimeout` | `time.Duration` | `3s` | 读取超时 |
+| `WriteTimeout` | `time.Duration` | `3s` | 写入超时 |
 
 ---
 
 ## 快速使用
+
+> **连接性检查**：`NewRedisClient` 和 `NewStandaloneRedisClient` 在返回前都会执行一次带超时（`DialTimeout`）的 Redis `PING`；若连不上会返回带上下文的错误（如 `lock: redis cluster unreachable: ...`），调用方应处理该错误。
+
+- 生产环境使用 `lock.NewRedisClient(lock.RedisOption{...})` 连接 Redis Cluster。
+- 本地开发/测试使用 `lock.NewStandaloneRedisClient(lock.StandaloneRedisOption{...})` 连接单节点 Redis。
 
 ### 基础获取/释放
 
@@ -102,16 +120,18 @@ import (
     "context"
     "errors"
     "fmt"
+    "os"
+    "strings"
     "time"
 
-    "github.com/paic/nsp-common/pkg/lock"
+    "github.com/jinleili-zz/nsp-platform/lock"
 )
 
 func main() {
     // 1. 创建客户端（生产环境使用 Redis Cluster）
     client, err := lock.NewRedisClient(lock.RedisOption{
-        Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-        Password: "your-password",
+        Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+        Password: os.Getenv("REDIS_PASSWORD"),
     })
     if err != nil {
         panic(err)
@@ -141,13 +161,30 @@ func main() {
 }
 ```
 
+### 单节点模式（开发/测试）
+
+仅用于本地开发或 demo，连接单个 Redis 节点：
+
+```go
+client, err := lock.NewStandaloneRedisClient(lock.StandaloneRedisOption{
+    Addr: os.Getenv("REDIS_ADDR"),
+})
+if err != nil {
+    panic(err)
+}
+defer client.Close()
+
+// 之后用法与 Redis Cluster 完全一致
+orderLock := client.New("order:pay:ORD-123", lock.WithTTL(10*time.Second))
+```
+
 ### Redis ACL 认证
 
 ```go
 client, err := lock.NewRedisClient(lock.RedisOption{
-    Addrs:    []string{"redis-0:6379", "redis-1:6379", "redis-2:6379"},
-    Username: "svc-lock",
-    Password: "your-password",
+    Addrs:    strings.Split(os.Getenv("REDIS_ADDR"), ","),
+    Username: os.Getenv("REDIS_USERNAME"),
+    Password: os.Getenv("REDIS_PASSWORD"),
 })
 if err != nil {
     panic(err)
@@ -187,7 +224,7 @@ func longRunningTask(client lock.Client, taskID string) error {
     // 业务执行时间可能超过 TTL，启用 Watchdog 自动续约
     taskLock := client.New("task:report:"+taskID,
         lock.WithTTL(5*time.Second),
-        lock.WithWatchdog(),  // 每 TTL/3 ~ 1.6s 自动续约
+        lock.WithWatchdog(),  // 每 TTL/3 ≈ 1.67s 自动续约
     )
 
     ctx := context.Background()
@@ -240,8 +277,8 @@ func acquireWithTimeout(client lock.Client, resourceID string) error {
 
 ```go
 import (
-    "github.com/paic/nsp-common/pkg/lock"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/lock"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 func processWithLock(ctx context.Context, client lock.Client, orderID string) error {
@@ -276,8 +313,8 @@ import (
     "net/http"
 
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/lock"
-    "github.com/paic/nsp-common/pkg/logger"
+    "github.com/jinleili-zz/nsp-platform/lock"
+    "github.com/jinleili-zz/nsp-platform/logger"
 )
 
 type PaymentHandler struct {
@@ -382,5 +419,5 @@ func good2(client lock.Client, ctx context.Context) {
 
 | 错误 | 说明 | 处理建议 |
 |------|------|----------|
-| `ErrNotAcquired` | 锁被其他节点持有 | 重试或返回"资源繁忙" |
+| `ErrNotAcquired` | 锁竞争或当前对象仍在使用中 | 重试或返回"资源繁忙" |
 | `ErrLockExpired` | 锁已过期或不属于当前持有者 | 检查 TTL 设置，考虑启用 Watchdog |

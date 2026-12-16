@@ -5,15 +5,22 @@ package saga
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lib/pq"
 )
 
 // Store defines the interface for SAGA transaction persistence.
+// The built-in PostgresStore also commits action and poll results atomically
+// and checks lease ownership on runtime writes. Independent implementations
+// must provide their own concurrency and recovery guarantees. The fallback
+// path writes responses, poll tasks and statuses in separate calls and can
+// replay unresolved actions using the original step idempotency key.
 type Store interface {
 	// Transaction operations
 	CreateTransaction(ctx context.Context, tx *Transaction) error
@@ -245,7 +252,7 @@ func (s *PostgresStore) GetTransaction(ctx context.Context, id string) (*Transac
 	tx.Status = TxStatus(status)
 	tx.LastError = lastError.String
 	if len(payloadJSON) > 0 {
-		if err := json.Unmarshal(payloadJSON, &tx.Payload); err != nil {
+		if err := decodeJSON(payloadJSON, &tx.Payload); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 		}
 	}
@@ -266,7 +273,7 @@ func (s *PostgresStore) UpdateTransactionStatus(ctx context.Context, id string, 
 		SET status = $2, last_error = $3, updated_at = NOW(), finished_at = $4
 		WHERE id = $1
 	`
-	result, err := s.db.ExecContext(ctx, query, id, string(status), lastError, finishedAt)
+	result, err := s.driveExec(ctx, query, id, string(status), lastError, finishedAt)
 	if err != nil {
 		return fmt.Errorf("failed to update transaction status: %w", err)
 	}
@@ -289,7 +296,7 @@ func (s *PostgresStore) UpdateTransactionStep(ctx context.Context, id string, cu
 		SET current_step = $2, updated_at = NOW()
 		WHERE id = $1
 	`
-	result, err := s.db.ExecContext(ctx, query, id, currentStep)
+	result, err := s.driveExec(ctx, query, id, currentStep)
 	if err != nil {
 		return fmt.Errorf("failed to update transaction step: %w", err)
 	}
@@ -385,7 +392,7 @@ func (s *PostgresStore) CreateSteps(ctx context.Context, steps []*Step) error {
 func (s *PostgresStore) GetSteps(ctx context.Context, txID string) ([]*Step, error) {
 	query := `
 		SELECT id, transaction_id, step_index, name, step_type, status,
-			action_method, action_url, action_payload, action_response,
+			action_method, action_url, action_payload, action_response #>> '{}' AS action_response,
 			compensate_method, compensate_url, compensate_payload,
 			poll_url, poll_method, poll_interval_sec, poll_max_times, poll_count,
 			poll_success_path, poll_success_value, poll_failure_path, poll_failure_value,
@@ -421,7 +428,7 @@ func (s *PostgresStore) GetSteps(ctx context.Context, txID string) ([]*Step, err
 func (s *PostgresStore) GetStep(ctx context.Context, stepID string) (*Step, error) {
 	query := `
 		SELECT id, transaction_id, step_index, name, step_type, status,
-			action_method, action_url, action_payload, action_response,
+			action_method, action_url, action_payload, action_response #>> '{}' AS action_response,
 			compensate_method, compensate_url, compensate_payload,
 			poll_url, poll_method, poll_interval_sec, poll_max_times, poll_count,
 			poll_success_path, poll_success_value, poll_failure_path, poll_failure_value,
@@ -494,17 +501,17 @@ func scanStep(rows *sql.Rows) (*Step, error) {
 	step.LastError = lastError.String
 
 	if len(actionPayloadJSON) > 0 {
-		if err := json.Unmarshal(actionPayloadJSON, &step.ActionPayload); err != nil {
+		if err := decodeJSON(actionPayloadJSON, &step.ActionPayload); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal action payload: %w", err)
 		}
 	}
 	if len(actionResponseJSON) > 0 {
-		if err := json.Unmarshal(actionResponseJSON, &step.ActionResponse); err != nil {
+		if err := decodeJSON(actionResponseJSON, &step.ActionResponse); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal action response: %w", err)
 		}
 	}
 	if len(compensatePayloadJSON) > 0 {
-		if err := json.Unmarshal(compensatePayloadJSON, &step.CompensatePayload); err != nil {
+		if err := decodeJSON(compensatePayloadJSON, &step.CompensatePayload); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal compensate payload: %w", err)
 		}
 	}
@@ -565,17 +572,17 @@ func scanStepRow(row *sql.Row) (*Step, error) {
 	step.LastError = lastError.String
 
 	if len(actionPayloadJSON) > 0 {
-		if err := json.Unmarshal(actionPayloadJSON, &step.ActionPayload); err != nil {
+		if err := decodeJSON(actionPayloadJSON, &step.ActionPayload); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal action payload: %w", err)
 		}
 	}
 	if len(actionResponseJSON) > 0 {
-		if err := json.Unmarshal(actionResponseJSON, &step.ActionResponse); err != nil {
+		if err := decodeJSON(actionResponseJSON, &step.ActionResponse); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal action response: %w", err)
 		}
 	}
 	if len(compensatePayloadJSON) > 0 {
-		if err := json.Unmarshal(compensatePayloadJSON, &step.CompensatePayload); err != nil {
+		if err := decodeJSON(compensatePayloadJSON, &step.CompensatePayload); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal compensate payload: %w", err)
 		}
 	}
@@ -602,7 +609,7 @@ func (s *PostgresStore) UpdateStepStatus(ctx context.Context, stepID string, sta
 		SET status = $2, last_error = $3, started_at = COALESCE($4, started_at), finished_at = $5
 		WHERE id = $1
 	`
-	result, err := s.db.ExecContext(ctx, query, stepID, string(status), lastError, startedAt, finishedAt)
+	result, err := s.driveExec(ctx, query, stepID, string(status), lastError, startedAt, finishedAt)
 	if err != nil {
 		return fmt.Errorf("failed to update step status: %w", err)
 	}
@@ -620,30 +627,20 @@ func (s *PostgresStore) UpdateStepStatus(ctx context.Context, stepID string, sta
 
 // UpdateStepResponse updates the action response of a step.
 func (s *PostgresStore) UpdateStepResponse(ctx context.Context, stepID string, response map[string]any) error {
-	responseJSON, err := json.Marshal(response)
-	if err != nil {
-		return fmt.Errorf("failed to marshal response: %w", err)
-	}
-
-	query := `
-		UPDATE saga_steps
-		SET action_response = $2
-		WHERE id = $1
-	`
-	result, err := s.db.ExecContext(ctx, query, stepID, responseJSON)
-	if err != nil {
-		return fmt.Errorf("failed to update step response: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-	if rowsAffected == 0 {
-		return fmt.Errorf("step not found: %s", stepID)
-	}
-
-	return nil
+	return writeResponse(response, func(body any) error {
+		result, err := s.driveExec(ctx, `UPDATE saga_steps SET action_response=$2 WHERE id=$1`, stepID, body)
+		if err != nil {
+			return fmt.Errorf("failed to update step response: %w", err)
+		}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to get rows affected: %w", err)
+		}
+		if rowsAffected == 0 {
+			return fmt.Errorf("step not found: %s", stepID)
+		}
+		return nil
+	})
 }
 
 // IncrementStepRetry increments the retry count of a step.
@@ -653,7 +650,7 @@ func (s *PostgresStore) IncrementStepRetry(ctx context.Context, stepID string) e
 		SET retry_count = retry_count + 1
 		WHERE id = $1
 	`
-	result, err := s.db.ExecContext(ctx, query, stepID)
+	result, err := s.driveExec(ctx, query, stepID)
 	if err != nil {
 		return fmt.Errorf("failed to increment step retry: %w", err)
 	}
@@ -677,11 +674,20 @@ func (s *PostgresStore) IncrementStepPollCount(ctx context.Context, stepID strin
 	}
 	defer dbTx.Rollback()
 
+	task, claimed := ctx.Value(pollKey{}).(*PollTask)
+	if claimed {
+		if err := lockPolling(ctx, dbTx, task); err != nil {
+			return err
+		}
+	}
 	stepQuery := `
 		UPDATE saga_steps
 		SET poll_count = poll_count + 1, next_poll_at = $2
 		WHERE id = $1
 	`
+	if claimed {
+		stepQuery += " AND status='polling'"
+	}
 	result, err := dbTx.ExecContext(ctx, stepQuery, stepID, nextPollAt)
 	if err != nil {
 		return fmt.Errorf("failed to increment step poll count: %w", err)
@@ -699,7 +705,12 @@ func (s *PostgresStore) IncrementStepPollCount(ctx context.Context, stepID strin
 		SET next_poll_at = $2
 		WHERE step_id = $1
 	`
-	result, err = dbTx.ExecContext(ctx, taskQuery, stepID, nextPollAt)
+	args := []any{stepID, nextPollAt}
+	if claimed {
+		taskQuery += " AND id=$3 AND locked_by=$4 AND locked_until=$5 AND locked_until>clock_timestamp()"
+		args = append(args, task.ID, task.LockedBy, task.LockedUntil)
+	}
+	result, err = dbTx.ExecContext(ctx, taskQuery, args...)
 	if err != nil {
 		return fmt.Errorf("failed to update poll task next poll time: %w", err)
 	}
@@ -735,7 +746,7 @@ func (s *PostgresStore) CreatePollTask(ctx context.Context, task *PollTask) erro
 // DeletePollTask removes a poll task by step ID.
 func (s *PostgresStore) DeletePollTask(ctx context.Context, stepID string) error {
 	query := `DELETE FROM saga_poll_tasks WHERE step_id = $1`
-	_, err := s.db.ExecContext(ctx, query, stepID)
+	err := s.pollExec(ctx, query, stepID)
 	if err != nil {
 		return fmt.Errorf("failed to delete poll task: %w", err)
 	}
@@ -796,7 +807,7 @@ func (s *PostgresStore) ListRecoverableTransactions(ctx context.Context, instanc
 		tx.Status = TxStatus(status)
 		tx.LastError = lastError.String
 		if len(payloadJSON) > 0 {
-			if err := json.Unmarshal(payloadJSON, &tx.Payload); err != nil {
+			if err := decodeJSON(payloadJSON, &tx.Payload); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 			}
@@ -886,7 +897,7 @@ func (s *PostgresStore) ListTimedOutTransactions(ctx context.Context, instanceID
 		tx.Status = TxStatus(status)
 		tx.LastError = lastError.String
 		if len(payloadJSON) > 0 {
-			if err := json.Unmarshal(payloadJSON, &tx.Payload); err != nil {
+			if err := decodeJSON(payloadJSON, &tx.Payload); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 			}
@@ -922,69 +933,31 @@ func (s *PostgresStore) ListTimedOutTransactions(ctx context.Context, instanceID
 // AcquirePollTasks acquires poll tasks using FOR UPDATE SKIP LOCKED for distributed safety.
 // It locks the tasks and returns them for processing.
 func (s *PostgresStore) AcquirePollTasks(ctx context.Context, instanceID string, batchSize int) ([]*PollTask, error) {
-	// Lock duration: 2 minutes
-	lockDuration := 2 * time.Minute
-	lockUntil := time.Now().Add(lockDuration)
-
-	// Use a database transaction for atomicity
-	dbTx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	// Preserve readable names when possible. A simple prefix would make
+	// different long hostnames indistinguishable in the 64-character column.
+	if utf8.RuneCountInString(instanceID) > 64 {
+		instanceID = fmt.Sprintf("%x", sha256.Sum256([]byte(instanceID)))
 	}
-	defer dbTx.Rollback()
-
-	// Select and lock tasks
-	selectQuery := `
-		SELECT id, step_id, transaction_id, next_poll_at
-		FROM saga_poll_tasks
-		WHERE next_poll_at <= NOW()
-		  AND (locked_until IS NULL OR locked_until < NOW())
-		ORDER BY next_poll_at
-		LIMIT $1
-		FOR UPDATE SKIP LOCKED
-	`
-
-	rows, err := dbTx.QueryContext(ctx, selectQuery, batchSize)
+	rows, err := s.db.QueryContext(ctx, `WITH due AS (
+ SELECT id FROM saga_poll_tasks WHERE next_poll_at<=NOW()
+ AND (locked_until IS NULL OR locked_until<=NOW()) ORDER BY next_poll_at,id
+ LIMIT $1 FOR UPDATE SKIP LOCKED)
+ UPDATE saga_poll_tasks p SET locked_by=$2,locked_until=clock_timestamp()+interval '2 minutes'
+ FROM due WHERE p.id=due.id
+ RETURNING p.id,p.step_id,p.transaction_id,p.next_poll_at,p.locked_by,p.locked_until`, batchSize, instanceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query poll tasks: %w", err)
+		return nil, err
 	}
-
+	defer rows.Close()
 	var tasks []*PollTask
-	var taskIDs []int64
 	for rows.Next() {
 		var task PollTask
-		err := rows.Scan(&task.ID, &task.StepID, &task.TransactionID, &task.NextPollAt)
-		if err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("failed to scan poll task: %w", err)
+		if err := rows.Scan(&task.ID, &task.StepID, &task.TransactionID, &task.NextPollAt, &task.LockedBy, &task.LockedUntil); err != nil {
+			return nil, err
 		}
 		tasks = append(tasks, &task)
-		taskIDs = append(taskIDs, task.ID)
 	}
-	rows.Close()
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating poll tasks: %w", err)
-	}
-
-	// Update lock for acquired tasks
-	if len(taskIDs) > 0 {
-		updateQuery := `
-			UPDATE saga_poll_tasks
-			SET locked_until = $1, locked_by = $2
-			WHERE id = ANY($3)
-		`
-		_, err = dbTx.ExecContext(ctx, updateQuery, lockUntil, instanceID, pq.Array(taskIDs))
-		if err != nil {
-			return nil, fmt.Errorf("failed to lock poll tasks: %w", err)
-		}
-	}
-
-	if err := dbTx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	return tasks, nil
+	return tasks, rows.Err()
 }
 
 // ReleasePollTask releases the lock on a poll task.
@@ -994,7 +967,7 @@ func (s *PostgresStore) ReleasePollTask(ctx context.Context, stepID string) erro
 		SET locked_until = NULL, locked_by = NULL
 		WHERE step_id = $1
 	`
-	_, err := s.db.ExecContext(ctx, query, stepID)
+	err := s.pollExec(ctx, query, stepID)
 	if err != nil {
 		return fmt.Errorf("failed to release poll task: %w", err)
 	}
@@ -1006,16 +979,14 @@ func (s *PostgresStore) ReleasePollTask(ctx context.Context, stepID string) erro
 // The same instance can re-claim (reentrant) to support lease renewal.
 // Returns (true, nil) when the lock is successfully acquired.
 func (s *PostgresStore) ClaimTransaction(ctx context.Context, txID string, instanceID string, leaseDuration time.Duration) (bool, error) {
-	lockedUntil := time.Now().Add(leaseDuration)
-
 	query := `
 		UPDATE saga_transactions
-		SET locked_by = $2, locked_until = $3, updated_at = NOW()
+		SET locked_by = $2, locked_until = clock_timestamp()+$3*interval '1 microsecond', updated_at = NOW()
 		WHERE id = $1
 		  AND status IN ('pending', 'running', 'compensating')
 		  AND (locked_by IS NULL OR locked_until < NOW() OR locked_by = $2)
 	`
-	result, err := s.db.ExecContext(ctx, query, txID, instanceID, lockedUntil)
+	result, err := s.db.ExecContext(ctx, query, txID, instanceID, leaseDuration.Microseconds())
 	if err != nil {
 		return false, fmt.Errorf("failed to claim transaction: %w", err)
 	}
@@ -1049,18 +1020,14 @@ func (s *PostgresStore) ReleaseTransaction(ctx context.Context, txID string, ins
 // concurrent overwrites by multiple instances.
 // Returns (true, nil) when the update is successful.
 func (s *PostgresStore) UpdateTransactionStatusCAS(ctx context.Context, txID string, expectedStatus TxStatus, newStatus TxStatus, lastError string) (bool, error) {
-	var finishedAt interface{}
-	if newStatus == TxStatusSucceeded || newStatus == TxStatusFailed {
-		now := time.Now()
-		finishedAt = now
-	}
-
 	query := `
 		UPDATE saga_transactions
-		SET status = $3, last_error = $4, updated_at = NOW(), finished_at = $5
+		SET status = $3, last_error = $4, updated_at = clock_timestamp(),
+		    finished_at = CASE WHEN $3::varchar IN ('succeeded','failed') THEN clock_timestamp() END
 		WHERE id = $1 AND status = $2
+		  AND ($3::varchar <> 'succeeded' OR timeout_at IS NULL OR timeout_at > clock_timestamp())
 	`
-	result, err := s.db.ExecContext(ctx, query, txID, string(expectedStatus), string(newStatus), lastError, finishedAt)
+	result, err := s.driveExec(ctx, query, txID, string(expectedStatus), string(newStatus), lastError)
 	if err != nil {
 		return false, fmt.Errorf("failed to CAS update transaction status: %w", err)
 	}
@@ -1110,7 +1077,7 @@ func (s *PostgresStore) scanTransactionWithKey(row *sql.Row) (*Transaction, erro
 	tx.ExternalKey = externalKey.String
 	tx.DefinitionHash = definitionHash.String
 	if len(payloadJSON) > 0 {
-		if err := json.Unmarshal(payloadJSON, &tx.Payload); err != nil {
+		if err := decodeJSON(payloadJSON, &tx.Payload); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 		}
 	}

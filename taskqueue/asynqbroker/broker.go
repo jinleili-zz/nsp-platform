@@ -3,6 +3,7 @@ package asynqbroker
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -43,7 +44,16 @@ func (b *Broker) Publish(ctx context.Context, task *taskqueue.Task) (*taskqueue.
 		opts = append(opts, asynq.Queue(task.Queue))
 	}
 	if timeout := resolveTimeout(task.Timeout, b.defaultTimeout); timeout > 0 {
-		opts = append(opts, asynq.Timeout(timeout))
+		effective, rounded := normalizeTimeout(timeout)
+		if rounded {
+			b.log.WarnContext(ctx, "task timeout rounded up to whole seconds",
+				logger.FieldTaskType, task.Type,
+				logger.FieldQueue, task.Queue,
+				"original", timeout.String(),
+				"effective", effective.String(),
+			)
+		}
+		opts = append(opts, asynq.Timeout(effective))
 	}
 	if maxRetry := resolveMaxRetry(task.MaxRetry, b.defaultMaxRetry); maxRetry != nil {
 		n := *maxRetry
@@ -80,6 +90,27 @@ func resolveTimeout(taskTimeout, brokerDefault time.Duration) time.Duration {
 		return taskTimeout
 	}
 	return brokerDefault
+}
+
+// normalizeTimeout rounds a positive duration up to whole seconds because asynq
+// stores Timeout in integer seconds and treats 0 seconds as "use 30m default".
+// Values above the largest whole-second time.Duration are clamped to avoid
+// overflowing asynq's time.Duration(msg.Timeout) * time.Second computation.
+func normalizeTimeout(timeout time.Duration) (time.Duration, bool) {
+	if timeout <= 0 {
+		return timeout, false
+	}
+	const maxWholeSeconds = time.Duration(math.MaxInt64/int64(time.Second)) * time.Second
+	if timeout >= maxWholeSeconds {
+		if timeout > maxWholeSeconds {
+			return maxWholeSeconds, true
+		}
+		return timeout, false
+	}
+	if rem := timeout % time.Second; rem != 0 {
+		return timeout + (time.Second - rem), true
+	}
+	return timeout, false
 }
 
 // resolveMaxRetry returns the effective max retry: task-level > broker default.

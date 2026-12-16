@@ -14,12 +14,13 @@ package config
 // Business code should only depend on this interface.
 type Loader interface {
 	// Load loads the configuration file and unmarshals it into target (must be a pointer).
-	// Each call will re-read the file content.
+	// Each call re-reads the file. When Watch is enabled, failure to start
+	// the watcher is reported by Load and retried on the next call.
 	Load(target any) error
 
 	// OnChange registers a configuration change callback.
 	//
-	// After the configuration source changes and is successfully reloaded,
+	// After the configuration source changes and a reload is attempted,
 	// all registered callbacks are triggered in registration order.
 	//
 	// The apply function passed to each callback is provided by the wrapper layer.
@@ -28,7 +29,7 @@ type Loader interface {
 	// watched file, a configuration center push (Nacos/Apollo), or any other
 	// mechanism – the wrapper layer handles the details.
 	//
-	// Callbacks are executed sequentially in a single goroutine.
+	// Callbacks are executed sequentially without overlapping batches.
 	// A panic in one callback is recovered so that subsequent callbacks still run.
 	//
 	// If Watch=false, registering a callback does not error, but it will never
@@ -37,7 +38,8 @@ type Loader interface {
 
 	// Close stops configuration watching and releases associated resources
 	// (file descriptors, background goroutines, etc.).
-	// Safe to call multiple times; subsequent calls are no-ops.
+	// Safe to call repeatedly, including from a callback. An in-progress
+	// callback can finish after Close returns.
 	// Should be called during graceful shutdown and at the end of test cases.
 	Close()
 }

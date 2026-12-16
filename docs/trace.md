@@ -292,14 +292,13 @@ logger.InfoContext(ctx, "处理订单", "order_id", "ORD-001")
 
 ### 中间件顺序
 
-```go
-// 正确顺序：Trace 在 Logger 之前
-router.Use(trace.TraceMiddleware(instanceID))  // 1. 先注入 trace_id
-router.Use(loggerMiddleware())                  // 2. 后记录日志
+仓库示例 `examples/server/main.go` 使用以下顺序。恢复和访问日志中间件位于 `examples/internal/middleware`，业务服务可接入自己的对应实现。
 
-// 错误顺序：日志中无 trace_id
-router.Use(loggerMiddleware())                  // 日志时 trace_id 还未注入
+```go
+router.Use(middleware.GinRecovery())
 router.Use(trace.TraceMiddleware(instanceID))
+router.Use(middleware.GinLogger())
+router.Use(auth.AKSKAuthMiddleware(verifier, authOptions))
 ```
 
 ### TraceID 格式校验

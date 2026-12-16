@@ -132,7 +132,7 @@ psql -h localhost -U saga -d saga_test -f migrations/saga.sql
 | payload | JSONB | 全局负载数据 |
 | current_step | INT | 当前步骤索引 |
 | timeout_at | TIMESTAMPTZ | 超时时间 |
-| locked_by | VARCHAR(128) | 持有锁的实例 ID (多实例并发控制) |
+| locked_by | VARCHAR(128) | 持有锁的实例标识和领取 UUID (多实例并发控制) |
 | locked_until | TIMESTAMPTZ | 锁过期时间，超过此时间其他实例可抢占 |
 
 #### 2. saga_steps (步骤表)
@@ -198,13 +198,13 @@ sagactl [--dsn <dsn>] <list|failed|show|watch> [flags]
 示例：
 
 ```bash
-SAGA_OBSERVER_DSN="postgres://user:pass@localhost:5432/nsp?sslmode=disable" \
+SAGA_OBSERVER_DSN="$SAGA_OBSERVER_DSN" \
 go run ./cmd/sagactl list --status running
 
-SAGA_OBSERVER_DSN="postgres://user:pass@localhost:5432/nsp?sslmode=disable" \
+SAGA_OBSERVER_DSN="$SAGA_OBSERVER_DSN" \
 go run ./cmd/sagactl show <tx-id>
 
-SAGA_OBSERVER_DSN="postgres://user:pass@localhost:5432/nsp?sslmode=disable" \
+SAGA_OBSERVER_DSN="$SAGA_OBSERVER_DSN" \
 go run ./cmd/sagactl watch <tx-id>
 
 go run ./cmd/sagactl watch -h
@@ -217,7 +217,7 @@ import "github.com/jinleili-zz/nsp-platform/saga"
 
 // 创建引擎
 engine, err := saga.NewEngine(&saga.Config{
-    DSN:              "postgres://user:pass@localhost:5432/dbname?sslmode=disable",
+    DSN:              os.Getenv("SAGA_EXAMPLE_DSN"),
     WorkerCount:      4,                    // 并发 Worker 数量
     PollBatchSize:    20,                   // 每次轮询批量大小
     PollScanInterval: 3 * time.Second,      // 轮询扫描间隔
@@ -245,7 +245,7 @@ customClient := &http.Client{
 }
 
 engine, err := saga.NewEngine(&saga.Config{
-    DSN:        "postgres://user:pass@localhost:5432/dbname?sslmode=disable",
+    DSN:        os.Getenv("SAGA_EXAMPLE_DSN"),
     HTTPClient: customClient,
 })
 ```
@@ -395,7 +395,20 @@ log.Printf("事务成功 txID=%s status=%s", txID, status.Status)
 - 当 `SubmitAndWait` 因上下文取消、查询基础设施错误或 `ErrTransactionDisappeared` 返回错误时，`status` 只保证是最后一次已知状态，可能为 `nil`；读取 `status.Status` 前应先判空。
 - `SubmitAndWait` 可被多个 goroutine 并发安全调用。
 - `SubmitAndWait` 依赖至少一个连接同一存储的运行中 engine 实例推进事务，不要求必须由当前实例执行。
-- 当前实现下，如果事务已持久化但未被执行者接手，事务可能长时间停留在 `pending`；`timeoutScanner` 主要负责兜底处理未被活跃执行者接手、或实例崩溃后遗留的超时事务。
+- 当 `WorkerCount <= 0` 时，`NewEngine` 和 `NewCoordinator` 都将并发数设为 4。
+- 事务扫描失败日志包含 `instance_id`。续租和释放失败日志还包含 `tx_id`，有追踪信息时会带上 `trace_id` 和 `span_id`。步骤恢复和轮询失败日志包含 `tx_id` 和 `step_id`。
+- 引擎启动时和每个 `CoordScanInterval`（默认 5 秒）发现未持锁或租约过期的非终态事务。每轮最多发现 100 条，受本地队列剩余容量限制。入队失败仍返回已持久化的 ID，后续扫描会再次调度。超时扫描只负责调度，已经进入补偿的事务保留原始失败原因。
+- PostgreSQL 在 worker 开始处理时才领取事务。默认租约为 5 分钟，每隔租期的三分之一续租。事务表的 `locked_by` 为实例标识前 90 个字符加斜线和本次领取的 UUID。续租和受租约保护的写入在取得事务行锁后按数据库时钟校验归属和有效期。失去租约后停止推进。停机时独立尝试释放租约，最多等待 5 秒。
+- 从 `running` 切换到 `compensating` 时，只有确认更新成功才继续执行补偿。写入报错或状态不匹配时，协调器结束本轮处理并尝试释放租约。后续扫描会重新调度仍需处理的事务。
+- 正向请求成功后，同步步骤将响应和成功状态一起提交，异步步骤将响应、`polling` 和轮询任务一起提交。写入失败先重试本地保存，仍失败则尽量保留响应。恢复时已记录响应的 `running` 步骤只补写本地状态，超时后可补偿。没有结果记录且事务尚未超时时，使用原步骤 ID 作为 `X-Idempotency-Key` 重发。下游须对该键去重并返回原结果。远端成功后若数据库持续不可写且已超过事务期限，需人工核对未确认的副作用。
+- 恢复时按连续成功的步骤补写落后的 `CurrentStep`。异步通知只唤醒当前步骤复查。等待期间默认每秒读取一次步骤，单次读取最多 2 秒且受事务期限约束。读失败后按 2、4、8、16、30 秒退避。步骤等待上限默认 10 分钟，届时先复查持久化状态。事务超时可中断复查、退避和最终成功写入。成功写入受事务期限和 5 秒写入上限约束。事务到期且提交结果不明时，只有仍处于 `running` 的事务能切换到补偿。停机取消等待不会触发补偿。
+- 若响应中的零字符或超大数字超出 PostgreSQL JSONB 的表示范围，SDK 将该对象的 JSON 文本作为 JSONB 字符串保存。普通响应仍存为对象。Store 与 observer 均还原原对象。直接查询该列可用 `action_response #>> '{}'` 取得 JSON 文本。旧版本无法读取这类特殊记录，多实例部署请统一升级。
+- 正向异步请求已受理、轮询次数耗尽仍无法确认结果时，事务回滚会补偿该步骤。下游明确返回失败时，仍只回滚先前的成功步骤。补偿接口应支持按原动作标识取消尚未完成的任务并幂等处理。
+- PostgreSQL 轮询器按任务 ID、持有者和本次领取的到期时间校验租约。轮询成功、明确失败或次数耗尽时，一次提交步骤结果、完成时间、计数和轮询任务的物理删除，提交成功后才通知。`PollMaxTimes` 包含本次尝试和请求错误，最后一次仍可成功。持久化失败时可能重复查询下游，轮询接口应允许重复调用。
+- 轮询任务的 `locked_by` 保留不超过 64 个字符的实例名，超长时使用完整实例名的 SHA-256 十六进制摘要。单次轮询租约为 2 分钟，不续期。建议将轮询 HTTP 超时设为小于 2 分钟并为提交预留时间，默认 HTTP 超时 30 秒。使用自定义 HTTPClient 时请在客户端设置超时。事务进入补偿后，迟到的轮询结果不会覆盖此前保存的响应，也不会增加计数。终态事务的残留任务会在再次被领取时清理。
+- 若补偿过程中停机或补偿状态写入失败，恢复后使用原 `<stepID>-compensate` 键重试未确认的补偿。下游补偿也需要按键去重。
+- 以上原子提交和租约校验由内置 PostgreSQL 实现提供。公开 `Store` 接口签名不变，独立自定义存储仍需自行保证并发写入安全。
+- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。`SubmitOnce` 成功时将最终 ID 写入 `def.ID`，冲突或写入失败时保留原值。
 
 ### 6. 查询事务状态
 
@@ -507,19 +520,8 @@ PollSuccessValue: "success"
 ## 运行测试
 
 ```bash
-# 启动 PostgreSQL
-docker run -d --name saga-postgres \
-  -e POSTGRES_USER=saga \
-  -e POSTGRES_PASSWORD=saga123 \
-  -e POSTGRES_DB=saga_test \
-  -p 5432:5432 postgres:15
-
-# 执行迁移
-docker exec -i saga-postgres psql -U saga -d saga_test < migrations/saga.sql
-
-# 运行测试
-cd nsp-common/pkg/saga
-TEST_DSN="postgres://saga:saga123@localhost:5432/saga_test?sslmode=disable" go test -v
+# 从仓库根目录运行。测试账号需要建 schema 的权限，未配置时跳过数据库用例。
+TEST_DSN="$TEST_DSN" go test -race -count=1 ./saga/...
 ```
 
 ---
@@ -532,7 +534,7 @@ TEST_DSN="postgres://saga:saga123@localhost:5432/saga_test?sslmode=disable" go t
 - 网络超时可能导致重试
 - 崩溃恢复可能重新执行步骤
 
-每个 HTTP 请求会携带 `X-Idempotency-Key` 头，值为步骤 ID，服务端应基于此实现幂等。
+正向请求的 `X-Idempotency-Key` 为步骤 ID，补偿请求使用 `<stepID>-compensate`。服务端应按键去重。轮询请求不发送该头，查询应允许重复执行。
 
 ### 2. 补偿接口设计
 
@@ -578,7 +580,7 @@ SAGA 模块支持多实例部署，通过以下机制保证并发安全：
 
 ```
 saga_transactions 表新增字段：
-- locked_by:    VARCHAR(128)  -- 持有锁的实例 ID
+- locked_by:    VARCHAR(128)  -- 持有锁的实例标识和领取 UUID
 - locked_until: TIMESTAMPTZ   -- 锁过期时间
 ```
 
@@ -601,18 +603,7 @@ WHERE id = $id AND status = $expected_status
 
 ### 3. 任务扫描安全
 
-恢复扫描和超时扫描使用 `FOR UPDATE SKIP LOCKED`：
-
-```sql
-SELECT * FROM saga_transactions
-WHERE status IN ('pending', 'running', 'compensating')
-  AND (locked_by IS NULL OR locked_until < NOW())
-FOR UPDATE SKIP LOCKED
-```
-
-- 已被锁定的事务会被跳过，不会阻塞
-- 扫描后立即设置 `locked_by` 和 `locked_until`
-- 处理完成或失败后释放锁
+内置引擎只扫描可领取的事务 ID，进入本地队列时不持有租约。worker 原子领取后才驱动状态机。轮询任务仍通过 `FOR UPDATE SKIP LOCKED` 领取，过期的 Poller 不能释放、改期或删除后来者的任务。
 
 ### 4. 崩溃恢复
 
@@ -634,10 +625,10 @@ FOR UPDATE SKIP LOCKED
 ## 文件结构
 
 ```
-nsp-common/
-├── migrations/
-│   └── saga.sql                   # 数据库建表脚本
-└── pkg/saga/
+nsp-platform/
+└── saga/
+    ├── migrations/saga.sql        # 建表与增量升级
+    ├── store_runtime.go           # 状态提交和租约检查
     ├── coordinator.go             # 协调器（状态机驱动）
     ├── definition.go              # SAGA/Step 定义结构
     ├── engine.go                  # 引擎入口 API

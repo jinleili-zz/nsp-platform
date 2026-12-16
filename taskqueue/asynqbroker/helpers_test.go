@@ -59,8 +59,13 @@ func newInspectorForTest(t *testing.T, opt asynq.RedisConnOpt) *Inspector {
 
 func waitFor(t *testing.T, desc string, fn func() (bool, error)) {
 	t.Helper()
+	waitForTimeout(t, 5*time.Second, desc, fn)
+}
 
-	deadline := time.Now().Add(5 * time.Second)
+func waitForTimeout(t *testing.T, timeout time.Duration, desc string, fn func() (bool, error)) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		ok, err := fn()

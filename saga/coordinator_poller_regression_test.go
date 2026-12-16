@@ -2,6 +2,7 @@ package saga
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -627,5 +628,68 @@ func TestPostgresStoreIncrementStepPollCountReschedulesPollTask(t *testing.T) {
 	}
 	if !storedTaskNextPollAt.Equal(nextPollAt) {
 		t.Fatalf("expected saga_poll_tasks.next_poll_at %v, got %v", nextPollAt, storedTaskNextPollAt)
+	}
+}
+
+func TestNewCoordinatorWorkerCount(t *testing.T) {
+	for _, tc := range []struct{ configured, want int }{{0, 4}, {-1, 4}, {2, 2}} {
+		c := NewCoordinator(newRegressionStore(), nil, nil, &CoordinatorConfig{WorkerCount: tc.configured})
+		if got := c.config.WorkerCount; got != tc.want {
+			t.Errorf("WorkerCount=%d: got %d, want %d", tc.configured, got, tc.want)
+		}
+	}
+}
+
+type compensationCASStore struct {
+	*regressionStore
+	firstErr error
+	attempts int
+}
+
+func (s *compensationCASStore) UpdateTransactionStatusCAS(ctx context.Context, id string, from, to TxStatus, reason string) (bool, error) {
+	if to == TxStatusCompensating {
+		s.attempts++
+		if s.attempts == 1 {
+			return false, s.firstErr
+		}
+	}
+	return s.regressionStore.UpdateTransactionStatusCAS(ctx, id, from, to, reason)
+}
+
+func TestCompensationCASStopsCurrentDrive(t *testing.T) {
+	initSagaTestLogger(t)
+	for _, tc := range []struct {
+		name    string
+		err     error
+		expired bool
+	}{
+		{"write error", errors.New("write rejected"), false},
+		{"lease lost on timeout", errLeaseLost, true},
+		{"status conflict", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &compensationCASStore{regressionStore: newRegressionStore(), firstErr: tc.err}
+			tx := &Transaction{ID: "tx", Status: TxStatusRunning}
+			if tc.expired {
+				deadline := time.Now().Add(-time.Second)
+				tx.TimeoutAt = &deadline
+			}
+			s.put(tx, &Step{ID: "step", TransactionID: tx.ID, Status: StepStatusFailed, LastError: "rejected"})
+			c := NewCoordinator(s, nil, nil, nil)
+			output := captureSagaLogOutput(t, func() { c.driveTransaction(t.Context(), tx.ID) })
+			if s.attempts != 1 {
+				t.Fatalf("expected one compensation transition attempt, got %d", s.attempts)
+			}
+			if strings.Contains(output, "failed to switch transaction") != (tc.err != nil) ||
+				strings.Contains(output, "transaction status already changed") != (tc.err == nil) {
+				t.Fatalf("unexpected CAS diagnostics: %s", output)
+			}
+			// A new claim can still finish the transaction if it remains running.
+			c.driveTransaction(t.Context(), tx.ID)
+			got, _ := s.GetTransaction(t.Context(), tx.ID)
+			if got.Status != TxStatusFailed || s.attempts != 2 {
+				t.Fatalf("recovery: status=%s attempts=%d", got.Status, s.attempts)
+			}
+		})
 	}
 }

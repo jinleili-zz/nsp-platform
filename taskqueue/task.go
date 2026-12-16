@@ -25,7 +25,7 @@ type Task struct {
 	Reply    *ReplySpec        // Optional reply routing specification
 	Priority Priority          // Execution priority
 	Metadata map[string]string // Extensible metadata
-	Timeout  time.Duration     // Per-task execution timeout; zero means not set
+	Timeout  time.Duration     // Per-task execution timeout; zero inherits broker default; positive values are rounded up to whole seconds
 	MaxRetry *int              // Per-task max retry count; nil means not set
 }
 

@@ -51,6 +51,10 @@ func appendStepLogFields(args []any, step *Step) []any {
 	return args
 }
 
+func stepErrorFields(txID string, step *Step, err error) []any {
+	return appendStepLogFields([]any{sagaFieldTxID, txID, logger.FieldError, err}, step)
+}
+
 func withSagaTraceContext(ctx context.Context, tc *trace.TraceContext) context.Context {
 	if tc == nil {
 		return ctx

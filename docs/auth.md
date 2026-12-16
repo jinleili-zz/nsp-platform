@@ -1,6 +1,6 @@
 # Auth 模块
 
-> 包路径：`github.com/paic/nsp-common/pkg/auth`
+> 包路径：`github.com/jinleili-zz/nsp-platform/auth`
 
 ## 功能说明
 
@@ -10,8 +10,11 @@ Auth 模块解决以下问题：
 - **防重放攻击**：时间戳校验（±5分钟）+ Nonce 一次性校验
 - **安全传输**：SK 永不传输，只参与签名计算
 - **Gin 集成**：开箱即用的中间件，支持路径豁免
+- **API 访问限制**：按凭证配置允许的路径前缀（`AllowedPaths`），未配置则允许全部
 
 ---
+
+在 [示例服务](../examples/server/main.go) 中，依次注册 GinRecovery、TraceMiddleware、GinLogger、AKSKAuthMiddleware。
 
 ## 核心接口
 
@@ -20,10 +23,11 @@ Auth 模块解决以下问题：
 ```go
 // Credential 凭证结构体
 type Credential struct {
-    AccessKey string   // AK，公开标识，随请求传输
-    SecretKey string   // SK，私钥，仅服务端存储，永不传输
-    Label     string   // 描述，如 "nsp-order-service"
-    Enabled   bool     // 是否启用，false 时拒绝认证
+    AccessKey   string     // AK，公开标识，随请求传输
+    SecretKey   string     // SK，私钥，仅服务端存储，永不传输
+    Label       string     // 描述，如 "nsp-order-service"
+    Enabled     bool       // 是否启用，false 时拒绝认证
+    AllowedPaths []string  // 允许访问的路径前缀（按路径段匹配）；空 = 允许全部（默认，向后兼容）
 }
 
 // CredentialStore 凭证存储接口
@@ -109,7 +113,7 @@ package main
 
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -131,11 +135,12 @@ func main() {
 
     // 2. 初始化 Nonce 存储（生产环境建议使用 Redis）
     nonceStore := auth.NewMemoryNonceStore()
+    defer nonceStore.Stop()
 
     // 3. 创建验证器（使用默认配置）
     verifier := auth.NewVerifier(credStore, nonceStore, nil)
 
-    // 4. 配置 Gin 中间件
+    // 4. 这里只展示鉴权。完整的中间件顺序见 examples/server/main.go。
     router := gin.New()
     router.Use(auth.AKSKAuthMiddleware(verifier, &auth.MiddlewareOption{
         // 豁免健康检查和 Prometheus 指标接口
@@ -171,7 +176,7 @@ import (
     "net/http"
     "strings"
 
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -229,7 +234,7 @@ import (
     "net/http"
 
     "github.com/go-resty/resty/v2"
-    "github.com/paic/nsp-common/pkg/auth"
+    "github.com/jinleili-zz/nsp-platform/auth"
 )
 
 func main() {
@@ -297,9 +302,9 @@ signature = hex(HMAC-SHA256(SecretKey, StringToSign))
 ```go
 import (
     "github.com/gin-gonic/gin"
-    "github.com/paic/nsp-common/pkg/auth"
-    "github.com/paic/nsp-common/pkg/logger"
-    "github.com/paic/nsp-common/pkg/trace"
+    "github.com/jinleili-zz/nsp-platform/auth"
+    "github.com/jinleili-zz/nsp-platform/logger"
+    "github.com/jinleili-zz/nsp-platform/trace"
 )
 
 func orderHandler(c *gin.Context) {
@@ -343,6 +348,39 @@ func (s *OrderService) CreateOrder(ctx context.Context, req CreateOrderRequest) 
     return nil
 }
 ```
+
+---
+
+## API 访问限制（AllowedPaths）
+
+`Credential.AllowedPaths` 配置该凭证允许访问的**路径前缀**，采用按路径段匹配：
+
+- `/api/v1/orders` 允许 `/api/v1/orders` 和 `/api/v1/orders/123`，**不**允许 `/api/v1/orders2`
+- `/api/v1/`（尾斜杠）允许 `/api/v1/` 下所有路径
+- **空 / 未配置 = 允许全部路径**（默认行为，向后兼容，现有业务零改动）
+- query 不参与匹配；`Skipper` 豁免的路径同时豁免授权检查
+
+访问未授权路径返回 `403`：
+
+```json
+{"code": 403, "message": "requested path is not allowed"}
+```
+
+配置示例：
+
+```go
+credStore := auth.NewMemoryStore([]*auth.Credential{
+    {
+        AccessKey:    "order-service-ak",
+        SecretKey:    "order-service-sk-32-characters!",
+        Label:        "order-service",
+        Enabled:      true,
+        AllowedPaths: []string{"/api/v1/orders"}, // 只允许订单相关 API
+    },
+})
+```
+
+热更新：`MemoryStore.Add(cred)` 按 AK 整体覆盖凭证（含 `AllowedPaths`）。
 
 ---
 
@@ -394,3 +432,4 @@ signer.Sign(req)  // 最后调用
 | `ErrNonceReused` | 401 | Nonce 已被使用（重放攻击） |
 | `ErrAKNotFound` | 401 | AK 不存在或已禁用 |
 | `ErrSignatureMismatch` | 401 | 签名不匹配 |
+| `ErrAccessDenied` | 403 | 凭证未获授权访问该路径（AllowedPaths 限制） |

@@ -90,10 +90,66 @@ func (e *Executor) updateStepStatus(ctx context.Context, stepID string, status S
 	return e.store.UpdateStepStatus(writeCtx, stepID, status, lastError)
 }
 
-func (e *Executor) updateStepResponse(ctx context.Context, stepID string, response map[string]any) error {
+var errStepStorage = errors.New("step storage unavailable")
+var errActionPersistence = errors.New("action succeeded but persistence incomplete")
+
+// Retry only local writes. If the commit result is uncertain, check the row
+// before retrying. Recovery can replay a running action with its original key.
+func (e *Executor) persistAction(ctx context.Context, step *Step, response map[string]any, task *PollTask) error {
 	writeCtx, cancel := durableStoreContext(ctx)
 	defer cancel()
-	return e.store.UpdateStepResponse(writeCtx, stepID, response)
+	status := StepStatusSucceeded
+	if task != nil {
+		status = StepStatusPolling
+	}
+	save := func() error {
+		if s, ok := e.store.(actionStore); ok {
+			return s.completeAction(writeCtx, step, response, task)
+		}
+		if err := e.store.UpdateStepResponse(writeCtx, step.ID, response); err != nil {
+			return err
+		}
+		if task != nil {
+			if err := e.store.CreatePollTask(writeCtx, task); err != nil {
+				return err
+			}
+		}
+		return e.store.UpdateStepStatus(writeCtx, step.ID, status, "")
+	}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = save(); err == nil {
+			step.ActionResponse = response
+			step.Status = status
+			return nil
+		}
+		if errors.Is(err, errLeaseLost) || writeCtx.Err() != nil {
+			break
+		}
+		current, readErr := e.store.GetStep(writeCtx, step.ID)
+		if readErr == nil && current != nil && current.Status != StepStatusRunning {
+			if current.Status == status {
+				*step = *current
+				return nil
+			}
+			break
+		}
+		if attempt < 2 {
+			select {
+			case <-writeCtx.Done():
+				return fmt.Errorf("%w: %w", errActionPersistence, err)
+			case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+			}
+		}
+	}
+	// An async task insert can fail independently of the step table. Preserve
+	// the confirmed result if possible, even when the full transition failed.
+	if s, ok := e.store.(actionStore); ok && writeCtx.Err() == nil && !errors.Is(err, errLeaseLost) {
+		if saveErr := s.recordActionResult(writeCtx, step.ID, response); saveErr != nil {
+			err = errors.Join(err, saveErr)
+		}
+	}
+	return fmt.Errorf("%w: %w", errActionPersistence, err)
 }
 
 func (e *Executor) incrementStepRetry(ctx context.Context, stepID string) error {
@@ -111,7 +167,7 @@ func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step,
 
 	// Update step status to running
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
-		return fmt.Errorf("failed to update step status to running: %w", err)
+		return fmt.Errorf("%w: failed to mark running: %w", errStepStorage, err)
 	}
 
 	// Build template data for rendering
@@ -178,19 +234,7 @@ func (e *Executor) ExecuteStep(ctx context.Context, tx *Transaction, step *Step,
 		return e.handleHTTPError(ctx, step, err)
 	}
 
-	if err := e.updateStepResponse(ctx, step.ID, response); err != nil {
-		return fmt.Errorf("failed to update step response: %w", err)
-	}
-
-	if err := e.updateStepStatus(ctx, step.ID, StepStatusSucceeded, ""); err != nil {
-		return fmt.Errorf("failed to update step status to succeeded: %w", err)
-	}
-
-	// Update step in memory for subsequent template rendering
-	step.ActionResponse = response
-	step.Status = StepStatusSucceeded
-
-	return nil
+	return e.persistAction(ctx, step, response, nil)
 }
 
 // ExecuteAsyncStep executes an asynchronous step's forward action and sets up polling.
@@ -202,7 +246,7 @@ func (e *Executor) ExecuteAsyncStep(ctx context.Context, tx *Transaction, step *
 
 	// Update step status to running
 	if err := e.store.UpdateStepStatus(ctx, step.ID, StepStatusRunning, ""); err != nil {
-		return fmt.Errorf("failed to update step status to running: %w", err)
+		return fmt.Errorf("%w: failed to mark running: %w", errStepStorage, err)
 	}
 
 	// Build template data for rendering
@@ -269,34 +313,11 @@ func (e *Executor) ExecuteAsyncStep(ctx context.Context, tx *Transaction, step *
 		return e.handleHTTPError(ctx, step, err)
 	}
 
-	if err := e.updateStepResponse(ctx, step.ID, response); err != nil {
-		return fmt.Errorf("failed to update step response: %w", err)
-	}
+	return e.persistAction(ctx, step, response, newPollTask(tx, step))
+}
 
-	// Update step in memory
-	step.ActionResponse = response
-
-	// Set up polling
-	nextPollAt := time.Now().Add(time.Duration(step.PollIntervalSec) * time.Second)
-	pollTask := &PollTask{
-		StepID:        step.ID,
-		TransactionID: tx.ID,
-		NextPollAt:    nextPollAt,
-	}
-
-	writeCtx, writeCancel := durableStoreContext(ctx)
-	defer writeCancel()
-	if err := e.store.CreatePollTask(writeCtx, pollTask); err != nil {
-		return fmt.Errorf("failed to create poll task: %w", err)
-	}
-
-	// Update step status to polling
-	if err := e.updateStepStatus(ctx, step.ID, StepStatusPolling, ""); err != nil {
-		return fmt.Errorf("failed to update step status to polling: %w", err)
-	}
-
-	step.Status = StepStatusPolling
-	return nil
+func newPollTask(tx *Transaction, step *Step) *PollTask {
+	return &PollTask{StepID: step.ID, TransactionID: tx.ID, NextPollAt: time.Now().Add(time.Duration(step.PollIntervalSec) * time.Second)}
 }
 
 // CompensateStep executes a step's compensation action.
@@ -314,7 +335,9 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 	renderedURL, err := RenderURL(step.CompensateURL, templateData)
 	if err != nil {
 		errMsg := fmt.Sprintf("%s 0 retries: failed to render compensate URL: %v", compensationFailurePrefix, err)
-		e.store.UpdateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
+		if saveErr := e.updateStepStatus(ctx, step.ID, StepStatusFailed, errMsg); saveErr != nil {
+			return fmt.Errorf("persist compensation failure: %w", saveErr)
+		}
 		return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 	}
 
@@ -324,7 +347,9 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 		bodyBytes, err = RenderPayloadJSON(step.CompensatePayload, templateData)
 		if err != nil {
 			errMsg := fmt.Sprintf("%s 0 retries: failed to render compensate payload: %v", compensationFailurePrefix, err)
-			e.store.UpdateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
+			if saveErr := e.updateStepStatus(ctx, step.ID, StepStatusFailed, errMsg); saveErr != nil {
+				return fmt.Errorf("persist compensation failure: %w", saveErr)
+			}
 			return fmt.Errorf("%s: %w", errMsg, ErrCompensationFailed)
 		}
 	}
@@ -394,9 +419,16 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 		resp.Body.Close()
 	}
 
+	// Cancellation while the final request is in flight leaves its outcome
+	// unknown. Recovery can retry with the same compensation key.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	// All retries exhausted
 	errMsg := fmt.Sprintf("%s %d retries: %v", compensationFailurePrefix, maxRetries, lastErr)
-	_ = e.updateStepStatus(ctx, step.ID, StepStatusFailed, errMsg)
+	if saveErr := e.updateStepStatus(ctx, step.ID, StepStatusFailed, errMsg); saveErr != nil {
+		return fmt.Errorf("persist compensation failure: %w", saveErr)
+	}
 	if lastErr != nil {
 		return fmt.Errorf("%s %d retries: %w: %w", compensationFailurePrefix, maxRetries, ErrCompensationFailed, lastErr)
 	}
@@ -405,6 +437,9 @@ func (e *Executor) CompensateStep(ctx context.Context, tx *Transaction, step *St
 
 // handleHTTPError handles HTTP errors and determines if retry is possible.
 func (e *Executor) handleHTTPError(ctx context.Context, step *Step, err error) error {
+	if ctx.Err() != nil && !transactionExecutionTimedOut(ctx) {
+		return ctx.Err()
+	}
 	if transactionExecutionTimedOut(ctx) {
 		timeoutErr := fmt.Errorf("%w: %v", errTransactionExecutionTimeout, err)
 		if updateErr := e.updateStepStatus(ctx, step.ID, StepStatusFailed, timeoutErr.Error()); updateErr != nil {
@@ -487,6 +522,18 @@ func (e *Executor) Poll(ctx context.Context, tx *Transaction, step *Step, allSte
 	return parseHTTPResponseEnvelope(resp)
 }
 
+func decodeJSON(data []byte, dest any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dest); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 func parseHTTPResponseEnvelope(resp *http.Response) (map[string]any, error) {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -503,7 +550,7 @@ func parseHTTPResponseEnvelope(resp *http.Response) (map[string]any, error) {
 	}
 
 	var payload any
-	if err := json.Unmarshal(trimmedBody, &payload); err != nil {
+	if err := decodeJSON(trimmedBody, &payload); err != nil {
 		return nil, fmt.Errorf("HTTP %d: invalid JSON response: %w", resp.StatusCode, err)
 	}
 

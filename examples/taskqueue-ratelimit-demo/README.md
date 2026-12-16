@@ -6,7 +6,7 @@
 
 asynq 限流方案依赖两个 `asynq.Config` 字段，本仓库通过 `asynqbroker.ConsumerConfig` 暴露出来：
 
-- **`IsFailure func(error) bool`** —— 判断 handler 返回的 error 是否算"失败"。返回 `false` 时任务仍会重试，但 `retried` 计数**不递增**，因此不会因重试次数耗尽被归档（进死信）。限流是"暂时拒绝"，本不该算失败、不该被丢弃。
+- `IsFailure` 只在仍有重试预算时参与判断。返回 `false` 会安排重试并保留当前计数。`MaxRetry=0` 或最后一次尝试失败时，asynq 会直接归档任务，即使错误来自限流。
 - **`RetryDelayFunc`** —— 决定重试延迟。结合自定义 `RateLimitError`，可按 `RetryIn` 精确调度重试，而非默认指数退避。
 
 本 demo 通过 **`NO_ISFAILURE` 环境变量切换对照组**，直观对比这两个配置的作用：

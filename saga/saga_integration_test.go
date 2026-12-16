@@ -6,7 +6,7 @@
 //
 // Run with:
 //
-//	TEST_DSN="postgres://nsp_user:nsp_password@localhost:5432/saga_test?sslmode=disable" go test -v -run TestIntegration -count=1 -timeout 300s ./pkg/saga/
+//	TEST_DSN="$TEST_DSN" go test -v -run TestIntegration -count=1 -timeout 300s ./saga
 package saga
 
 import (
@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,30 +29,11 @@ import (
 // helpers
 // ---------------------------------------------------------------------------
 
-const defaultTestDSN = "postgres://nsp_user:nsp_password@localhost:5432/saga_test?sslmode=disable"
-
-func testDSN() string {
-	if v := os.Getenv("TEST_DSN"); v != "" {
-		return v
-	}
-	return defaultTestDSN
-}
-
-// cleanTables truncates all saga tables so each test is isolated.
-func cleanTables(t *testing.T, db *sql.DB) {
-	t.Helper()
-	for _, tbl := range []string{"saga_poll_tasks", "saga_steps", "saga_transactions"} {
-		if _, err := db.Exec("DELETE FROM " + tbl); err != nil {
-			t.Fatalf("failed to clean table %s: %v", tbl, err)
-		}
-	}
-}
-
 // newTestEngine creates an engine with fast scan intervals for testing.
 func newTestEngine(t *testing.T, instanceID string) *Engine {
 	t.Helper()
 	e, err := NewEngine(&Config{
-		DSN:               testDSN(),
+		DSN:               getTestDSN(t),
 		WorkerCount:       2,
 		PollBatchSize:     10,
 		PollScanInterval:  500 * time.Millisecond,
@@ -137,7 +117,6 @@ func TestIntegration_AllSyncStepsSucceed(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc01-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -202,7 +181,6 @@ func TestIntegration_SyncStepFailTriggersCompensation(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc02-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -270,7 +248,6 @@ func TestIntegration_AsyncStepPollSuccess(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc03-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -336,7 +313,6 @@ func TestIntegration_AsyncStepPollFailure(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc04-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -410,7 +386,6 @@ func TestIntegration_StepRetry(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc05-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -472,7 +447,6 @@ func TestIntegration_TransactionTimeout(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc06-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -540,7 +514,6 @@ func TestIntegration_CrashRecovery(t *testing.T) {
 
 	// Phase 1: create engine, submit transaction, step-1 will finish but step-2 blocks
 	engine1 := newTestEngine(t, "tc07-inst1")
-	cleanTables(t, engine1.DB())
 	ctx := context.Background()
 	engine1.Start(ctx)
 
@@ -577,7 +550,7 @@ func TestIntegration_CrashRecovery(t *testing.T) {
 	close(step1Gate)
 
 	// Query via separate DB connection since engine1 is stopped
-	db, _ := sql.Open("postgres", testDSN())
+	db, _ := sql.Open("postgres", getTestDSN(t))
 	defer db.Close()
 
 	var currentStatus string
@@ -631,7 +604,6 @@ func TestIntegration_AsyncPollTimeout(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc08-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -668,7 +640,9 @@ func TestIntegration_AsyncPollTimeout(t *testing.T) {
 	if st.Status != "failed" {
 		t.Fatalf("TC-08 FAIL: expected failed, got %s", st.Status)
 	}
-	t.Logf("TC-08 PASS: txID=%s status=%s compensateCalled=%d", txID, st.Status, atomic.LoadInt32(&compensateCalled))
+	if got := atomic.LoadInt32(&compensateCalled); got != 1 {
+		t.Fatalf("expected one rollback after poll timeout, got %d", got)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +663,6 @@ func TestIntegration_IdempotencyKeyPropagated(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc09-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -747,7 +720,6 @@ func TestIntegration_MultiInstanceExclusivity(t *testing.T) {
 	defer svc.Close()
 
 	engine1 := newTestEngine(t, "tc10-inst1")
-	cleanTables(t, engine1.DB())
 	engine2 := newTestEngine(t, "tc10-inst2")
 	ctx := context.Background()
 
@@ -837,7 +809,6 @@ func TestIntegration_MultiInstanceCrashRecovery(t *testing.T) {
 
 	// Phase 1: Instance-1 starts, submits transaction, step-2 is blocked
 	engine1 := newTestEngine(t, "tc11-inst1")
-	cleanTables(t, engine1.DB())
 	ctx := context.Background()
 	engine1.Start(ctx)
 
@@ -874,7 +845,7 @@ func TestIntegration_MultiInstanceCrashRecovery(t *testing.T) {
 	close(step2Gate)
 
 	// Query via separate DB connection since engine1 is stopped
-	db, _ := sql.Open("postgres", testDSN())
+	db, _ := sql.Open("postgres", getTestDSN(t))
 	defer db.Close()
 
 	var currentStatus string
@@ -930,7 +901,6 @@ func TestIntegration_TemplateRendering(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc12-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -987,7 +957,6 @@ func TestIntegration_ConcurrentMultiInstance(t *testing.T) {
 	defer svc.Close()
 
 	engine1 := newTestEngine(t, "tc13-inst1")
-	cleanTables(t, engine1.DB())
 	engine2 := newTestEngine(t, "tc13-inst2")
 	engine3 := newTestEngine(t, "tc13-inst3")
 
@@ -1073,7 +1042,6 @@ func TestIntegration_ForwardFailCompensateOKLastError(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc14-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -1148,7 +1116,6 @@ func TestIntegration_ForwardFailCompensateFailLastError(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc15-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -1225,7 +1192,6 @@ func TestIntegration_AsyncSubmitFailLastError(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc16-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -1312,7 +1278,6 @@ func TestIntegration_AsyncPollFailKeepsCause(t *testing.T) {
 	defer svc.Close()
 
 	engine := newTestEngine(t, "tc17-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 	engine.Start(ctx)
 	defer engine.Stop()
@@ -1386,7 +1351,6 @@ func TestIntegration_AsyncPollFailKeepsCause(t *testing.T) {
 
 func TestIntegration_RecoveryPreservesCompensationFailure(t *testing.T) {
 	engine := newTestEngine(t, "tc18-inst1")
-	cleanTables(t, engine.DB())
 	ctx := context.Background()
 
 	// 直接插入"实例 A 补偿失败后、写事务终态前崩溃"的现场：
