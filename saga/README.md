@@ -61,7 +61,7 @@ SAGA_EXAMPLE_DSN="$SAGA_EXAMPLE_DSN" go run ./examples/saga-demo
 
 | 组件 | 文件 | 职责 |
 |------|------|------|
-| **Engine** | `engine.go` | 引擎入口，提供 Submit/SubmitAndWait/Query/Start/Stop API |
+| **Engine** | `engine.go` | 引擎入口，提供 Submit/SubmitOnce/SubmitAndWait/Query/Start/Stop API |
 | **Coordinator** | `coordinator.go` | 协调器，状态机驱动事务执行流程 |
 | **Executor** | `executor.go` | 执行器，负责 HTTP 调用（正向/补偿/轮询） |
 | **Poller** | `poller.go` | 轮询器，处理异步步骤的状态查询 |
@@ -117,10 +117,10 @@ SAGA_EXAMPLE_DSN="$SAGA_EXAMPLE_DSN" go run ./examples/saga-demo
 
 ### 表结构
 
-执行数据库迁移脚本创建表：
+在仓库根目录执行迁移脚本，创建表或为已有表补齐幂等提交字段和唯一索引。
 
 ```bash
-psql -h localhost -U saga -d saga_test -f migrations/saga.sql
+psql "$TEST_DSN" -v ON_ERROR_STOP=1 -f saga/migrations/saga.sql
 ```
 
 #### 1. saga_transactions (全局事务表)
@@ -132,6 +132,8 @@ psql -h localhost -U saga -d saga_test -f migrations/saga.sql
 | payload | JSONB | 全局负载数据 |
 | current_step | INT | 当前步骤索引 |
 | timeout_at | TIMESTAMPTZ | 超时时间 |
+| external_key | VARCHAR(256) | 幂等提交键，唯一索引 `uq_saga_tx_external_key` 约束所有非 NULL 值 |
+| definition_hash | CHAR(64) | 事务定义的 SHA-256 摘要 |
 | locked_by | VARCHAR(128) | 持有锁的实例标识和领取 UUID (多实例并发控制) |
 | locked_until | TIMESTAMPTZ | 锁过期时间，超过此时间其他实例可抢占 |
 
@@ -386,6 +388,9 @@ log.Printf("事务成功 txID=%s status=%s", txID, status.Status)
 说明：
 
 - `Submit` 适合异步提交后由调用方自行轮询或观测。
+- `engine.SubmitOnce(ctx, externalKey, def)` 要求外部键非空。首次提交后若未收到响应，可用相同的键和定义重试。重放返回原事务 ID，不重复入队。成功时将最终 ID 写入 `def.ID`，失败时保留原值。
+- 定义摘要覆盖名称、超时、初始 payload 和有序步骤，不包含 `def.ID`。同一键对应不同定义时，可用 `errors.Is(err, saga.ErrSagaDefinitionConflict)` 判断冲突。
+- 配置了 `CredentialStore` 且有步骤指定 `AuthAK` 时，`SubmitOnce` 会先查询外部键。已有事务的重放和冲突判断均无需访问凭证存储。新提交仍校验凭证，并发插入遇到唯一键冲突时重新查询。执行步骤时的签名仍需有效凭证。
 - `SubmitAndWait` 适合当前请求必须拿到最终结果的场景。
 - `Query` 在事务不存在时返回 `ErrTransactionNotFound`；调用方应使用 `errors.Is(err, saga.ErrTransactionNotFound)` 判断。
 - `SubmitAndWait` 只控制当前调用的等待生命周期；事务自身超时仍由 `WithTimeout` 控制。
@@ -408,7 +413,7 @@ log.Printf("事务成功 txID=%s status=%s", txID, status.Status)
 - 轮询任务的 `locked_by` 保留不超过 64 个字符的实例名，超长时使用完整实例名的 SHA-256 十六进制摘要。单次轮询租约为 2 分钟，不续期。建议将轮询 HTTP 超时设为小于 2 分钟并为提交预留时间，默认 HTTP 超时 30 秒。使用自定义 HTTPClient 时请在客户端设置超时。事务进入补偿后，迟到的轮询结果不会覆盖此前保存的响应，也不会增加计数。终态事务的残留任务会在再次被领取时清理。
 - 若补偿过程中停机或补偿状态写入失败，恢复后使用原 `<stepID>-compensate` 键重试未确认的补偿。下游补偿也需要按键去重。
 - 以上原子提交和租约校验由内置 PostgreSQL 实现提供。公开 `Store` 接口签名不变，独立自定义存储仍需自行保证并发写入安全。
-- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。`SubmitOnce` 成功时将最终 ID 写入 `def.ID`，冲突或写入失败时保留原值。
+- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。
 
 ### 6. 查询事务状态
 

@@ -189,7 +189,7 @@ examples/
 ### 当前代码结构
 
 - `definition.go`：事务定义、步骤定义、Builder
-- `engine.go`：引擎入口，对外暴露 `NewEngine`、`Start`、`Stop`、`Submit`、`SubmitAndWait`、`Query`
+- `engine.go`：引擎入口，对外暴露 `NewEngine`、`Start`、`Stop`、`Submit`、`SubmitOnce`、`SubmitAndWait`、`Query`
 - `coordinator.go`：状态机驱动与事务协调
 - `executor.go`：HTTP 执行器，支持同步步骤、异步步骤、补偿、可选 AK/SK 签名
 - `poller.go`：异步步骤轮询
@@ -218,10 +218,12 @@ examples/
 - `(*Engine).Start`
 - `(*Engine).Stop`
 - `(*Engine).Submit`
+- `(*Engine).SubmitOnce`
 - `(*Engine).SubmitAndWait`
 - `(*Engine).Query`
 - `(*Engine).Store`
 - `(*Engine).DB`
+- `ErrSagaDefinitionConflict`
 - `ErrTransactionFailed`
 - `ErrTransactionNotFound`
 - `ErrTransactionDisappeared`
@@ -252,6 +254,8 @@ examples/
 - `Action`、`Compensate`、`Poll` 三类 HTTP 子事务当前统一要求响应满足 `HTTP 2xx`、body 非空、body 为 JSON object 且顶层 `code` 字段字符串化后等于 `"0"`；否则视为失败
 - `Poll` 在通过上述响应封套校验后，仍需继续使用 `PollSuccessPath` / `PollFailurePath` 判断异步步骤是成功、失败还是继续 `polling`
 - `Engine.Submit` 在配置了 `CredentialStore` 时，会对步骤中的 `AuthAK` 做 best-effort fail-fast 校验
+- `SubmitOnce(ctx context.Context, externalKey string, def *SagaDefinition) (string, error)` 要求非空外部键。同键同定义返回原事务 ID，不重复入队。同键不同定义返回可用 `errors.Is(err, saga.ErrSagaDefinitionConflict)` 识别的错误。成功时将最终 ID 写入 `def.ID`，失败时保留原值。
+- 配置了 `CredentialStore` 且步骤包含非空 `AuthAK` 时，`SubmitOnce` 在校验凭证前按外部键查询。已有记录的重放和冲突判断不依赖当前凭证。新提交仍按 `Submit` 的规则校验，并发插入遇到唯一键冲突后重新查询。
 - `Engine.Query` 当前在事务不存在时返回可被 `errors.Is(err, saga.ErrTransactionNotFound)` 识别的错误
 - `SubmitAndWait` 只控制当前调用的提交与等待生命周期；Saga 事务自身超时仍由 `SagaBuilder.WithTimeout` / `SagaDefinition.TimeoutSec` 决定
 - 当事务已进入 `running` 后，同步步骤出站请求和异步步骤等待都会感知事务级超时；一旦到达事务 deadline，coordinator 会优先在当前执行路径内切换到补偿流程
@@ -276,9 +280,10 @@ examples/
 - 轮询任务的 `locked_by` 保留不超过 64 个字符的实例名，超长时使用完整实例名的 SHA-256 十六进制摘要。单次轮询租约为 2 分钟，不续期。建议将轮询 HTTP 超时设为小于 2 分钟并为提交预留时间，默认 HTTP 超时 30 秒。使用自定义 HTTPClient 时请在客户端设置超时。事务进入补偿后，迟到的轮询结果不会覆盖此前保存的响应，也不会增加计数。终态事务的残留任务会在再次被领取时清理。
 - 若补偿过程中停机或补偿状态写入失败，恢复后使用原 `<stepID>-compensate` 键重试未确认的补偿。下游补偿也需要按键去重。
 - 以上原子提交和租约校验由内置 PostgreSQL 实现提供。公开 `Store` 接口签名不变，独立自定义存储仍需自行保证并发写入安全。
-- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。`SubmitOnce` 成功时将最终 ID 写入 `def.ID`，冲突或写入失败时保留原值。
+- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。
 - Store 接口当前不仅包含基础 CRUD，还包含：
   - `CreateTransactionWithSteps`
+  - `GetTransactionByExternalKey`
   - `ClaimTransaction`
   - `ReleaseTransaction`
   - `UpdateTransactionStatusCAS`
@@ -299,6 +304,7 @@ examples/
 当前 `saga/migrations/saga.sql` 除基础三张表外，还包含以下已落地扩展：
 
 - `saga_transactions` 增加 `locked_by`、`locked_until`
+- `saga_transactions.external_key` 为 `VARCHAR(256)`，非 NULL 值受唯一索引 `uq_saga_tx_external_key` 约束。`definition_hash` 为 `CHAR(64)`，保存名称、超时、初始 payload 和有序步骤的 SHA-256 摘要，不包含 `def.ID`。
 - `saga_steps` 增加 `auth_ak`
 - 所有建表和索引语句均使用 `IF NOT EXISTS`
 - 迁移末尾包含 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...` 兼容已有库
