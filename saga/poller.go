@@ -190,11 +190,11 @@ func (p *Poller) processPollTask(ctx context.Context, task *PollTask) {
 		p.log.ErrorContext(ctx, "failed to load poll step",
 			append(taskFields, logger.FieldError, err)...,
 		)
-		p.releasePollTask(ctx, task.StepID)
+		p.releasePollTask(ctx, task)
 		return
 	}
 	if step == nil || step.Status != StepStatusPolling {
-		p.deleteObsolete(ctx, task.StepID)
+		p.deleteObsolete(ctx, task, step)
 		return
 	}
 
@@ -204,20 +204,20 @@ func (p *Poller) processPollTask(ctx context.Context, task *PollTask) {
 		p.log.ErrorContext(ctx, "failed to load poll transaction",
 			append(taskFields, logger.FieldError, err)...,
 		)
-		p.releasePollTask(ctx, task.StepID)
+		p.releasePollTask(ctx, task)
 		return
 	}
 	// A previous owner may have left a polling row behind. Terminal
 	// transactions cannot resume polling. Read errors above are transient.
+	txCtx := rehydrateSagaTraceContext(ctx, tx)
 	if tx == nil || tx.Status == TxStatusSucceeded || tx.Status == TxStatusFailed {
-		p.deleteObsolete(ctx, task.StepID)
+		p.deleteObsolete(txCtx, task, step)
 		return
 	}
 	if tx.Status != TxStatusRunning {
-		p.releasePollTask(ctx, task.StepID)
+		p.releasePollTask(txCtx, task)
 		return
 	}
-	txCtx := rehydrateSagaTraceContext(ctx, tx)
 
 	// Get all steps for template rendering
 	allSteps, err := p.store.GetSteps(txCtx, task.TransactionID)
@@ -228,7 +228,7 @@ func (p *Poller) processPollTask(ctx context.Context, task *PollTask) {
 				logger.FieldError, err,
 			}, tx), step)...,
 		)
-		p.releasePollTask(txCtx, task.StepID)
+		p.releasePollTask(txCtx, task)
 		return
 	}
 
@@ -239,7 +239,7 @@ func (p *Poller) processPollTask(ctx context.Context, task *PollTask) {
 	}
 	response, err := p.executor.Poll(txCtx, tx, step, allSteps)
 	if txCtx.Err() != nil {
-		p.releasePollTask(ctx, task.StepID)
+		p.releasePollTask(txCtx, task)
 		return
 	}
 	step.PollCount++
@@ -304,8 +304,8 @@ func (p *Poller) finishPoll(ctx context.Context, task *PollTask, step *Step, res
 		}
 	}
 	if err != nil {
-		p.log.ErrorContext(ctx, "failed to commit poll result", sagaFieldStepID, step.ID, logger.FieldError, err)
-		p.releasePollTask(ctx, step.ID)
+		p.log.ErrorContext(ctx, "failed to commit poll result", stepErrorFields(task.TransactionID, step, err)...)
+		p.releasePollTask(ctx, task)
 		return
 	}
 	p.notify(task.TransactionID, result)
@@ -318,30 +318,29 @@ func (p *Poller) scheduleNextPoll(ctx context.Context, task *PollTask, step *Ste
 
 	// Increment poll count and update next poll time
 	if err := p.store.IncrementStepPollCount(ctx, step.ID, nextPollAt); err != nil {
-		p.log.ErrorContext(ctx, "failed to reschedule next poll",
-			appendStepLogFields([]any{
-				logger.FieldError, err,
-			}, step)...,
-		)
+		p.log.ErrorContext(ctx, "failed to reschedule next poll", stepErrorFields(task.TransactionID, step, err)...)
 	}
 
 	// Release the poll task (unlock it)
-	p.releasePollTask(ctx, task.StepID)
+	p.releasePollTask(ctx, task)
 }
 
-func (p *Poller) deleteObsolete(ctx context.Context, stepID string) {
-	if err := p.store.DeletePollTask(ctx, stepID); err != nil {
-		p.log.WarnContext(ctx, "failed to delete obsolete poll task", sagaFieldStepID, stepID, logger.FieldError, err)
+func (p *Poller) deleteObsolete(ctx context.Context, task *PollTask, step *Step) {
+	if err := p.store.DeletePollTask(ctx, task.StepID); err != nil {
+		if step == nil {
+			step = &Step{ID: task.StepID}
+		}
+		p.log.WarnContext(ctx, "failed to delete obsolete poll task", stepErrorFields(task.TransactionID, step, err)...)
 	}
 }
 
 // releasePollTask releases the lock on a poll task.
-func (p *Poller) releasePollTask(ctx context.Context, stepID string) {
+func (p *Poller) releasePollTask(ctx context.Context, task *PollTask) {
 	cleanup, cancel := durableStoreContext(ctx)
 	defer cancel()
-	if err := p.store.ReleasePollTask(cleanup, stepID); err != nil {
+	if err := p.store.ReleasePollTask(cleanup, task.StepID); err != nil {
 		p.log.ErrorContext(ctx, "failed to release poll task",
-			sagaFieldStepID, stepID,
+			sagaFieldTxID, task.TransactionID, sagaFieldStepID, task.StepID,
 			sagaFieldInstance, p.config.InstanceID,
 			logger.FieldError, err,
 		)

@@ -192,3 +192,79 @@ func TestPollerRehydratesTraceContextForBackgroundLogs(t *testing.T) {
 		}
 	}
 }
+
+type leaseLogStore struct {
+	*regressionStore
+	loaded chan struct{}
+}
+
+func (s *leaseLogStore) runnableIDs(context.Context, int, bool) ([]string, error) {
+	return nil, errors.New("discovery failed")
+}
+
+func (s *leaseLogStore) GetSteps(ctx context.Context, id string) ([]*Step, error) {
+	close(s.loaded)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (s *leaseLogStore) renew(ctx context.Context, id, owner string, duration time.Duration) (bool, error) {
+	select {
+	case <-s.loaded:
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (s *leaseLogStore) ReleaseTransaction(context.Context, string, string) error {
+	return errors.New("release failed")
+}
+
+func TestCoordinatorDiscoveryAndLeaseLogFields(t *testing.T) {
+	initSagaTestLogger(t)
+	s := &leaseLogStore{newRegressionStore(), make(chan struct{})}
+	s.put(&Transaction{ID: "lease-tx", Status: TxStatusRunning, Payload: map[string]any{"_trace_id": "lease-trace"}})
+	c := NewCoordinator(s, nil, nil, &CoordinatorConfig{InstanceID: "coord-test", LeaseDuration: 150 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	output := captureSagaLogOutput(t, func() {
+		c.discover(ctx, false)
+		c.driveTransaction(ctx, "lease-tx")
+	})
+	for _, message := range []string{"failed to discover transactions", "transaction lease renewal failed", "failed to release transaction"} {
+		var line string
+		for _, entry := range strings.Split(output, "\n") {
+			if strings.Contains(entry, message) {
+				line = entry
+				break
+			}
+		}
+		if !strings.Contains(line, `"instance_id":"coord-test"`) {
+			t.Fatalf("missing instance for %q in %s", message, output)
+		}
+		if message != "failed to discover transactions" && (!strings.Contains(line, `"tx_id":"lease-tx"`) ||
+			!strings.Contains(line, `"trace_id":"lease-trace"`) || !strings.Contains(line, `"span_id":"`)) {
+			t.Fatalf("missing transaction context: %s", line)
+		}
+	}
+}
+
+type pollDeleteErrorStore struct{ *regressionStore }
+
+func (s *pollDeleteErrorStore) DeletePollTask(context.Context, string) error {
+	return errors.New("delete failed")
+}
+
+func TestPollerLogsIDsWhenStepIsMissing(t *testing.T) {
+	initSagaTestLogger(t)
+	p := NewPoller(&pollDeleteErrorStore{newRegressionStore()}, nil, nil)
+	output := captureSagaLogOutput(t, func() {
+		p.processPollTask(t.Context(), &PollTask{TransactionID: "tx-gone", StepID: "step-gone"})
+	})
+	for _, want := range []string{"failed to delete obsolete poll task", `"tx_id":"tx-gone"`, `"step_id":"step-gone"`} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("missing %s in %s", want, output)
+		}
+	}
+}

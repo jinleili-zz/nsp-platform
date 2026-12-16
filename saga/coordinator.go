@@ -71,6 +71,9 @@ func NewCoordinator(store Store, executor *Executor, poller *Poller, cfg *Coordi
 	}
 
 	defaults := DefaultCoordinatorConfig()
+	if cfg.WorkerCount <= 0 {
+		cfg.WorkerCount = defaults.WorkerCount
+	}
 	if cfg.ScanInterval <= 0 {
 		cfg.ScanInterval = defaults.ScanInterval
 	}
@@ -192,7 +195,7 @@ func (c *Coordinator) discover(ctx context.Context, expired bool) {
 	if store, ok := c.store.(recoveryStore); ok {
 		ids, err := store.runnableIDs(ctx, capacity, expired)
 		if err != nil {
-			c.log.ErrorContext(ctx, "failed to discover transactions", logger.FieldError, err)
+			c.log.ErrorContext(ctx, "failed to discover transactions", sagaFieldInstance, c.config.InstanceID, logger.FieldError, err)
 			return
 		}
 		for _, id := range ids {
@@ -210,11 +213,11 @@ func (c *Coordinator) discover(ctx context.Context, expired bool) {
 		txs, err = c.store.ListRecoverableTransactions(ctx, c.config.InstanceID, capacity, c.config.LeaseDuration)
 	}
 	if err != nil {
-		c.log.ErrorContext(ctx, "failed to list transactions", logger.FieldError, err)
+		c.log.ErrorContext(ctx, "failed to list transactions", sagaFieldInstance, c.config.InstanceID, logger.FieldError, err)
 		return
 	}
 	for _, tx := range txs {
-		c.release(ctx, tx.ID, c.config.InstanceID)
+		c.release(rehydrateSagaTraceContext(ctx, tx), tx.ID, c.config.InstanceID)
 		if ctx.Err() == nil {
 			c.Submit(tx.ID)
 		}
@@ -225,7 +228,8 @@ func (c *Coordinator) release(ctx context.Context, id, owner string) {
 	cleanup, cancel := durableStoreContext(ctx)
 	defer cancel()
 	if err := c.store.ReleaseTransaction(cleanup, id, owner); err != nil {
-		c.log.ErrorContext(cleanup, "failed to release transaction", sagaFieldTxID, id, logger.FieldError, err)
+		c.log.ErrorContext(cleanup, "failed to release transaction",
+			sagaFieldInstance, c.config.InstanceID, sagaFieldTxID, id, logger.FieldError, err)
 	}
 }
 
@@ -252,7 +256,7 @@ func (c *Coordinator) timeoutScanner(ctx context.Context) {
 // retain their original cause even when recovery happens after the deadline.
 func (c *Coordinator) scanTimeouts(ctx context.Context) { c.discover(ctx, true) }
 
-func (c *Coordinator) keepLease(ctx context.Context, cancel context.CancelFunc, id, owner string, done chan struct{}) {
+func (c *Coordinator) keepLease(ctx context.Context, cancel context.CancelFunc, id, owner string, done chan<- error) {
 	defer close(done)
 	interval := max(time.Nanosecond, c.config.LeaseDuration/3)
 	ticker := time.NewTicker(interval)
@@ -272,9 +276,15 @@ func (c *Coordinator) keepLease(ctx context.Context, cancel context.CancelFunc, 
 			renewCtx, stop := context.WithTimeout(ctx, interval)
 			ok, err := renew(renewCtx, id, owner, c.config.LeaseDuration)
 			stop()
+			if ctx.Err() != nil {
+				return
+			}
 			if !ok || err != nil {
 				cancel()
-				c.log.WarnContext(ctx, "transaction lease renewal failed", sagaFieldTxID, id, logger.FieldError, err)
+				if err == nil {
+					err = errLeaseLost
+				}
+				done <- err
 				return
 			}
 		}
@@ -312,12 +322,20 @@ func (c *Coordinator) driveTransaction(ctx context.Context, txID string) {
 		// Another instance is processing this transaction
 		return
 	}
-	// Release lock when done
-	defer c.release(ctx, txID, owner)
+	// Start renewal before the first read. Report its result here so the
+	// renewal goroutine never needs to share mutable trace state.
 	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
+	txCtx := ctx
+	done := make(chan error, 1)
 	go c.keepLease(ctx, cancel, txID, owner, done)
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			c.log.WarnContext(txCtx, "transaction lease renewal failed",
+				sagaFieldInstance, c.config.InstanceID, sagaFieldTxID, txID, logger.FieldError, err)
+		}
+		c.release(txCtx, txID, owner)
+	}()
 
 	for {
 		select {
@@ -345,7 +363,7 @@ func (c *Coordinator) driveTransaction(ctx context.Context, txID string) {
 			)
 			return
 		}
-		txCtx := rehydrateSagaTraceContext(ctx, tx)
+		txCtx = rehydrateSagaTraceContext(ctx, tx)
 
 		// Get all steps
 		steps, err := c.store.GetSteps(txCtx, txID)
@@ -397,8 +415,7 @@ func (c *Coordinator) driveTransaction(ctx context.Context, txID string) {
 // Returns true if the loop should continue, false if it should exit.
 func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, steps []*Step) bool {
 	if transactionTimedOut(tx) {
-		c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-		return true
+		return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 	}
 
 	// A crash can separate committing a step from updating the progress
@@ -436,8 +453,7 @@ func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, step
 			// Trigger compensation and continue loop to handle compensating status.
 			// Reason carries step identity + cause so it can survive as the
 			// transaction's final LastError (see executeCompensation).
-			c.triggerCompensation(ctx, tx, fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError))
-			return true // Continue loop to process compensation
+			return c.triggerCompensation(ctx, tx, fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, step.LastError))
 		default:
 			allSucceeded = false
 		}
@@ -446,8 +462,7 @@ func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, step
 	// All steps succeeded - use CAS to prevent concurrent status overwrites
 	if allSucceeded {
 		if transactionTimedOut(tx) {
-			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-			return true
+			return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 		}
 		execCtx, cancel := withTransactionExecutionContext(ctx, tx)
 		defer cancel()
@@ -456,9 +471,8 @@ func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, step
 		ok, err := c.store.UpdateTransactionStatusCAS(writeCtx, tx.ID, TxStatusRunning, TxStatusSucceeded, "")
 		if !ok && ctx.Err() == nil && (transactionTimedOut(tx) || transactionExecutionTimedOut(execCtx)) {
 			// A cancelled commit may have succeeded. Only running can switch
-			// to compensating, then reload the persisted outcome in the loop.
-			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-			return true
+			// to compensating, then continue if that transition succeeded.
+			return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 		}
 		if err != nil {
 			c.log.ErrorContext(ctx, "failed to mark transaction as succeeded",
@@ -490,7 +504,7 @@ func (c *Coordinator) executeNextStep(ctx context.Context, tx *Transaction, step
 			}
 			err := c.executor.persistAction(ctx, currentStep, currentStep.ActionResponse, task)
 			if err != nil {
-				c.log.ErrorContext(ctx, "failed to recover action result", logger.FieldError, err)
+				c.log.ErrorContext(ctx, "failed to recover action result", stepErrorFields(tx.ID, currentStep, err)...)
 			}
 			return err == nil
 		}
@@ -521,8 +535,7 @@ func (c *Coordinator) executeStep(ctx context.Context, tx *Transaction, step *St
 // executeSyncStep executes a synchronous step.
 func (c *Coordinator) executeSyncStep(ctx context.Context, tx *Transaction, step *Step, steps []*Step) bool {
 	if transactionTimedOut(tx) {
-		c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-		return true
+		return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 	}
 
 	execCtx, cancel := withTransactionExecutionContext(ctx, tx)
@@ -531,20 +544,18 @@ func (c *Coordinator) executeSyncStep(ctx context.Context, tx *Transaction, step
 	err := c.executor.ExecuteStep(execCtx, tx, step, steps)
 	if err == nil {
 		if transactionTimedOut(tx) || transactionExecutionTimedOut(execCtx) {
-			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-			return true
+			return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 		}
 
 		return c.advanceStep(ctx, tx, step.Index+1)
 	}
 
 	if ctx.Err() != nil || errors.Is(err, errActionPersistence) || errors.Is(err, errStepStorage) {
-		c.log.WarnContext(ctx, "deferring step to recovery", sagaFieldStepID, step.ID, logger.FieldError, err)
+		c.log.WarnContext(ctx, "deferring step to recovery", stepErrorFields(tx.ID, step, err)...)
 		return false
 	}
 	if errors.Is(err, errTransactionExecutionTimeout) {
-		c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-		return true
+		return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 	}
 
 	// Check error type
@@ -560,8 +571,7 @@ func (c *Coordinator) executeSyncStep(ctx context.Context, tx *Transaction, step
 		cause = err.Error()
 	}
 	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, cause)
-	c.triggerCompensation(ctx, tx, reason)
-	return true
+	return c.triggerCompensation(ctx, tx, reason)
 }
 
 func (c *Coordinator) waitRetry(ctx, execCtx context.Context) bool {
@@ -578,8 +588,7 @@ func (c *Coordinator) waitRetry(ctx, execCtx context.Context) bool {
 // executeAsyncStep initiates an asynchronous step.
 func (c *Coordinator) executeAsyncStep(ctx context.Context, tx *Transaction, step *Step, steps []*Step) bool {
 	if transactionTimedOut(tx) {
-		c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-		return true
+		return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 	}
 
 	execCtx, cancel := withTransactionExecutionContext(ctx, tx)
@@ -588,20 +597,18 @@ func (c *Coordinator) executeAsyncStep(ctx context.Context, tx *Transaction, ste
 	err := c.executor.ExecuteAsyncStep(execCtx, tx, step, steps)
 	if err == nil {
 		if transactionTimedOut(tx) || transactionExecutionTimedOut(execCtx) {
-			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-			return true
+			return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 		}
 		// Async step submitted, wait for poll result
 		return c.waitForAsyncStep(ctx, tx, step, steps)
 	}
 
 	if ctx.Err() != nil || errors.Is(err, errActionPersistence) || errors.Is(err, errStepStorage) {
-		c.log.WarnContext(ctx, "deferring step to recovery", sagaFieldStepID, step.ID, logger.FieldError, err)
+		c.log.WarnContext(ctx, "deferring step to recovery", stepErrorFields(tx.ID, step, err)...)
 		return false
 	}
 	if errors.Is(err, errTransactionExecutionTimeout) {
-		c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-		return true
+		return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 	}
 
 	// Check error type
@@ -616,8 +623,7 @@ func (c *Coordinator) executeAsyncStep(ctx context.Context, tx *Transaction, ste
 		cause = err.Error()
 	}
 	reason := fmt.Sprintf("step[%d] %s failed: %s", step.Index, step.Name, cause)
-	c.triggerCompensation(ctx, tx, reason)
-	return true
+	return c.triggerCompensation(ctx, tx, reason)
 }
 
 // The step result is already durable. A failed progress write can be
@@ -632,8 +638,7 @@ func (c *Coordinator) advanceStep(ctx context.Context, tx *Transaction, next int
 		return false
 	}
 	if transactionTimedOut(tx) || transactionExecutionTimedOut(execCtx) {
-		c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-		return true
+		return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 	}
 	if err != nil {
 		c.log.ErrorContext(ctx, "failed to advance transaction step", sagaFieldTxID, tx.ID, logger.FieldError, err)
@@ -656,8 +661,7 @@ func (c *Coordinator) waitForAsyncStep(ctx context.Context, tx *Transaction, ste
 			return false
 		}
 		if transactionTimedOut(tx) || transactionExecutionTimedOut(txCtx) {
-			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-			return true
+			return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 		}
 		// A read that began before expiry cannot settle a step timeout.
 		expired := !time.Now().Before(deadline)
@@ -668,22 +672,19 @@ func (c *Coordinator) waitForAsyncStep(ctx context.Context, tx *Transaction, ste
 			return false
 		}
 		if transactionTimedOut(tx) || transactionExecutionTimedOut(txCtx) {
-			c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-			return true
+			return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 		}
 		switch {
 		case err != nil:
-			c.log.WarnContext(ctx, "failed to reload async step", sagaFieldStepID, step.ID, logger.FieldError, err)
+			c.log.WarnContext(ctx, "failed to reload async step", stepErrorFields(tx.ID, step, err)...)
 			delay = min(2*delay, 30*time.Second)
 		case current == nil:
-			c.triggerCompensation(ctx, tx, fmt.Sprintf("async step %s not found", step.ID))
-			return true
+			return c.triggerCompensation(ctx, tx, fmt.Sprintf("async step %s not found", step.ID))
 		case current.Status == StepStatusSucceeded:
 			return c.advanceStep(ctx, tx, current.Index+1)
 		case current.Status == StepStatusFailed:
 			reason := fmt.Sprintf("step[%d] %s failed: %s", current.Index, current.Name, current.LastError)
-			c.triggerCompensation(ctx, tx, reason)
-			return true
+			return c.triggerCompensation(ctx, tx, reason)
 		case current.Status != StepStatusPolling:
 			return true
 		case expired:
@@ -696,16 +697,14 @@ func (c *Coordinator) waitForAsyncStep(ctx context.Context, tx *Transaction, ste
 				stop()
 				if err != nil {
 					if ctx.Err() == nil && transactionTimedOut(tx) {
-						c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
-						return true
+						return c.triggerCompensation(ctx, tx, errTransactionExecutionTimeout.Error())
 					}
-					c.log.ErrorContext(ctx, "failed to settle step timeout", logger.FieldError, err)
+					c.log.ErrorContext(ctx, "failed to settle step timeout", stepErrorFields(tx.ID, step, err)...)
 					return false
 				}
-			} else {
-				c.triggerCompensation(ctx, tx, "timeout waiting for async step")
+				return true
 			}
-			return true
+			return c.triggerCompensation(ctx, tx, "timeout waiting for async step")
 		default:
 			delay = time.Second
 		}
@@ -723,11 +722,11 @@ func (c *Coordinator) waitForAsyncStep(ctx context.Context, tx *Transaction, ste
 	}
 }
 
-// triggerCompensation initiates the compensation process using CAS to prevent
-// concurrent status overwrites by multiple instances.
-func (c *Coordinator) triggerCompensation(ctx context.Context, tx *Transaction, reason string) {
+// Continue driving only after a confirmed transition. If the write failed or
+// its outcome is unknown, let recovery reload the durable state on a new claim.
+func (c *Coordinator) triggerCompensation(ctx context.Context, tx *Transaction, reason string) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	writeCtx, cancel := durableStoreContext(ctx)
 	defer cancel()
@@ -740,6 +739,7 @@ func (c *Coordinator) triggerCompensation(ctx context.Context, tx *Transaction, 
 				"reason", reason,
 			}, tx)...,
 		)
+		return false
 	}
 	if !ok {
 		c.log.WarnContext(ctx, "transaction status already changed, skipping compensation trigger",
@@ -748,6 +748,7 @@ func (c *Coordinator) triggerCompensation(ctx context.Context, tx *Transaction, 
 			}, tx)...,
 		)
 	}
+	return ok
 }
 
 func needsCompensation(step *Step) bool {
