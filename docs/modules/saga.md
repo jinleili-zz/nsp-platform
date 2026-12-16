@@ -69,9 +69,11 @@ func NewEngine(cfg *Config) (*Engine, error)
 func (e *Engine) Start(ctx context.Context) error
 func (e *Engine) Stop() error
 func (e *Engine) Submit(ctx context.Context, def *SagaDefinition) (string, error)
+func (e *Engine) SubmitOnce(ctx context.Context, externalKey string, def *SagaDefinition) (string, error)
 func (e *Engine) SubmitAndWait(ctx context.Context, def *SagaDefinition) (string, *TransactionStatus, error)
 func (e *Engine) Query(ctx context.Context, txID string) (*TransactionStatus, error)
 
+var ErrSagaDefinitionConflict error
 var ErrTransactionFailed error
 var ErrTransactionNotFound error
 var ErrTransactionDisappeared error
@@ -421,6 +423,9 @@ func submitAndWait(engine *saga.Engine, ctx context.Context, def *saga.SagaDefin
 说明：
 
 - `Submit` 适合“先提交、后观测”的异步接入方式，返回成功只表示事务已入库。
+- `engine.SubmitOnce(ctx, externalKey, def)` 要求外部键非空。首次提交后若未收到响应，可用相同的键和定义重试。重放返回原事务 ID，不重复入队。成功时将最终 ID 写入 `def.ID`，失败时保留原值。
+- 定义摘要覆盖名称、超时、初始 payload 和有序步骤，不包含 `def.ID`。同一键对应不同定义时，可用 `errors.Is(err, saga.ErrSagaDefinitionConflict)` 判断冲突。
+- 配置了 `CredentialStore` 且有步骤指定 `AuthAK` 时，`SubmitOnce` 会先查询外部键。已有事务的重放和冲突判断均无需访问凭证存储。新提交仍校验凭证，并发插入遇到唯一键冲突时重新查询。执行步骤时的签名仍需有效凭证。
 - `SubmitAndWait` 适合调用方需要当前请求直接拿到最终结果的场景。
 - `Query` 在事务不存在时返回 `ErrTransactionNotFound`；调用方应使用 `errors.Is(err, saga.ErrTransactionNotFound)` 判断。
 - `SubmitAndWait` 只控制当前调用的提交与等待生命周期；事务自身超时仍由 `WithTimeout` / `TimeoutSec` 决定。
@@ -443,7 +448,7 @@ func submitAndWait(engine *saga.Engine, ctx context.Context, def *saga.SagaDefin
 - 轮询任务的 `locked_by` 保留不超过 64 个字符的实例名，超长时使用完整实例名的 SHA-256 十六进制摘要。单次轮询租约为 2 分钟，不续期。建议将轮询 HTTP 超时设为小于 2 分钟并为提交预留时间，默认 HTTP 超时 30 秒。使用自定义 HTTPClient 时请在客户端设置超时。事务进入补偿后，迟到的轮询结果不会覆盖此前保存的响应，也不会增加计数。终态事务的残留任务会在再次被领取时清理。
 - 若补偿过程中停机或补偿状态写入失败，恢复后使用原 `<stepID>-compensate` 键重试未确认的补偿。下游补偿也需要按键去重。
 - 以上原子提交和租约校验由内置 PostgreSQL 实现提供。公开 `Store` 接口签名不变，独立自定义存储仍需自行保证并发写入安全。
-- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。`SubmitOnce` 成功时将最终 ID 写入 `def.ID`，冲突或写入失败时保留原值。
+- 动态 JSON 数据中的数字按 `json.Number` 解码，避免 URL、补偿和查询中的大整数失真。直接对数字做 `float64` 类型断言的代码需调整。
 
 ---
 

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -260,32 +261,28 @@ func (e *Engine) Submit(ctx context.Context, def *SagaDefinition) (string, error
 // SubmitOnce submits a SAGA transaction definition idempotently under an
 // external key. Submitting the same key with the same definition returns the
 // original transaction ID; the same key with a different definition returns
-// ErrSagaDefinitionConflict. This closes the "Saga created but response lost"
-// window that would otherwise produce duplicate transactions on retry.
+// ErrSagaDefinitionConflict. Replaying an existing key does not revalidate
+// signing credentials or enqueue the transaction again.
 func (e *Engine) SubmitOnce(ctx context.Context, externalKey string, def *SagaDefinition) (string, error) {
 	if externalKey == "" {
 		return "", fmt.Errorf("external key is required")
 	}
-	txID, err := e.submit(ctx, def, externalKey)
-	if err == nil {
-		return txID, nil
-	}
-	if !isUniqueViolation(err) {
-		return "", err
-	}
-	// Key already exists: same definition -> replay the original transaction ID.
-	existing, qerr := e.store.GetTransactionByExternalKey(ctx, externalKey)
-	if qerr != nil {
-		return "", fmt.Errorf("failed to load transaction for external key: %w", qerr)
+	return e.submit(ctx, def, externalKey)
+}
+
+func (e *Engine) lookupSubmission(ctx context.Context, externalKey string, def *SagaDefinition) (id string, found bool, err error) {
+	existing, err := e.store.GetTransactionByExternalKey(ctx, externalKey)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to load transaction for external key: %w", err)
 	}
 	if existing == nil {
-		return "", fmt.Errorf("external key conflict but transaction not found: %s", externalKey)
+		return "", false, nil
 	}
 	if existing.DefinitionHash != hashDefinition(def) {
-		return "", fmt.Errorf("%w: external_key=%s", ErrSagaDefinitionConflict, externalKey)
+		return "", true, fmt.Errorf("%w: external_key=%s", ErrSagaDefinitionConflict, externalKey)
 	}
 	def.ID = existing.ID
-	return existing.ID, nil
+	return existing.ID, true, nil
 }
 
 func (e *Engine) submit(ctx context.Context, def *SagaDefinition, externalKey string) (string, error) {
@@ -294,6 +291,13 @@ func (e *Engine) submit(ctx context.Context, def *SagaDefinition, externalKey st
 	}
 
 	if e.config != nil && e.config.CredentialStore != nil {
+		// Only signed submissions need an extra read before validation.
+		// Credentials can change after the original transaction commits.
+		if externalKey != "" && slices.ContainsFunc(def.Steps, func(s Step) bool { return s.AuthAK != "" }) {
+			if id, found, err := e.lookupSubmission(ctx, externalKey, def); found || err != nil {
+				return id, err
+			}
+		}
 		for _, step := range def.Steps {
 			if step.AuthAK == "" {
 				continue
@@ -377,6 +381,12 @@ func (e *Engine) submit(ctx context.Context, def *SagaDefinition, externalKey st
 
 	// Create transaction and steps atomically in a single database transaction
 	if err := e.store.CreateTransactionWithSteps(ctx, tx, steps); err != nil {
+		// The unique index also resolves concurrent inserts after a lookup miss.
+		if externalKey != "" && isUniqueViolation(err) {
+			if id, found, lookupErr := e.lookupSubmission(ctx, externalKey, def); found || lookupErr != nil {
+				return id, lookupErr
+			}
+		}
 		return "", fmt.Errorf("failed to create transaction: %w", err)
 	}
 
