@@ -131,6 +131,15 @@ func checkedResult(ctx context.Context, err error) error {
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}
+	return translateRedisError(err)
+}
+
+// redsync can wrap a closed pool in a per-node error. Client shutdown is
+// part of the SDK contract, so keep the driver sentinel out of the chain.
+func translateRedisError(err error) error {
+	if errors.Is(err, redis.ErrClosed) {
+		return ErrClientClosed
+	}
 	return err
 }
 
@@ -239,7 +248,7 @@ func retryDelayFunc(delay time.Duration) func(tries int) time.Duration {
 func (c *redisClient) Close() error {
 	c.closeOnce.Do(func() {
 		c.cancelCtx()
-		c.closeErr = c.closer.Close()
+		c.closeErr = translateRedisError(c.closer.Close())
 	})
 	return c.closeErr
 }
@@ -291,7 +300,9 @@ type lease struct {
 	// extending and must not be extended concurrently.
 	gate chan struct{}
 
-	// stopCtx cancels the watchdog and prevents new manual renewals.
+	// Closing the client interrupts gate waits. Release and lease loss only
+	// cancel stopCtx, so the caller can still retry an unconfirmed release.
+	clientCtx  context.Context
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	wdDone     chan struct{}
@@ -319,11 +330,11 @@ func (l *redisLock) acquire(ctx context.Context, tries int) error {
 	}
 	// A finished context must not issue any command: with a warm pool the
 	// write could otherwise succeed and hand out a lock nobody asked for.
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if l.client.ctx.Err() != nil {
-		return redis.ErrClosed
+		return checkedResult(ctx, ErrClientClosed)
+	}
+	if err := checkedResult(ctx, nil); err != nil {
+		return err
 	}
 	if !l.beginCycle() {
 		return ErrNotAcquired
@@ -337,8 +348,11 @@ func (l *redisLock) acquire(ctx context.Context, tries int) error {
 
 	// The attempt runs separately so that Acquire can return at the caller's
 	// deadline even while a SET NX is still waiting for Redis.
+	// Stop redsync's retry timer on client shutdown as well.
+	attemptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	res := make(chan error, 1)
-	go func() { res <- mu.LockContext(ctx) }()
+	go func() { res <- mu.LockContext(attemptCtx) }()
 
 	select {
 	case err := <-res:
@@ -351,10 +365,13 @@ func (l *redisLock) acquire(ctx context.Context, tries int) error {
 		}
 		if l.client.ctx.Err() != nil {
 			discard(mu, nil)
-			return redis.ErrClosed
+			return checkedResult(ctx, ErrClientClosed)
 		}
 		l.adopt(mu)
 		return nil
+	case <-l.client.ctx.Done():
+		discard(mu, res)
+		return checkedResult(ctx, ErrClientClosed)
 	case <-ctx.Done():
 		discard(mu, res)
 		return ctx.Err()
@@ -371,7 +388,7 @@ func (l *redisLock) acquireError(ctx context.Context, err error) error {
 	if isContention(err) {
 		return ErrNotAcquired
 	}
-	return fmt.Errorf("lock: acquire %q: %w", l.name, err)
+	return fmt.Errorf("lock: acquire %q: %w", l.name, translateRedisError(err))
 }
 
 // newMutex creates the token-bound mutex of one acquisition cycle.
@@ -427,7 +444,13 @@ func (l *redisLock) endCycle() {
 // with acquiring set, so no other acquisition can observe a half-built lease.
 func (l *redisLock) adopt(mu redisMutex) *lease {
 	stopCtx, stopCancel := context.WithCancel(l.client.ctx)
-	ls := &lease{mu: mu, gate: make(chan struct{}, 1), stopCtx: stopCtx, stopCancel: stopCancel}
+	ls := &lease{
+		mu:         mu,
+		gate:       make(chan struct{}, 1),
+		clientCtx:  l.client.ctx,
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+	}
 	l.stateMu.Lock()
 	if l.opt.EnableWatchdog {
 		ls.wdDone = make(chan struct{})
@@ -461,17 +484,28 @@ func (l *redisLock) finishCycle(ls *lease) {
 // Release / Renew
 // ─────────────────────────────────────────────────────────────────────────────
 
+func (l *redisLock) activeLease(ctx context.Context) (*lease, error) {
+	if l.client.ctx.Err() != nil {
+		return nil, checkedResult(ctx, ErrClientClosed)
+	}
+	ls := l.currentLease()
+	if ls == nil {
+		return nil, ErrLockExpired
+	}
+	return ls, nil
+}
+
 // Release cancels the renewal loop, then waits for the lease gate with the
 // caller's deadline. On transport failure the caller may retry Release.
 func (l *redisLock) Release(ctx context.Context) error {
-	ls := l.currentLease()
-	if ls == nil {
-		return ErrLockExpired
-	}
-	ls.stopCancel()
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ls, err := l.activeLease(ctx)
+	if err != nil {
+		return err
+	}
+	ls.stopCancel()
 	if err := ls.enter(ctx); err != nil {
 		return err
 	}
@@ -497,7 +531,13 @@ func (ls *lease) enter(ctx context.Context) error {
 			ls.leave()
 			return err
 		}
+		if ls.clientCtx.Err() != nil {
+			ls.leave()
+			return checkedResult(ctx, ErrClientClosed)
+		}
 		return nil
+	case <-ls.clientCtx.Done():
+		return checkedResult(ctx, ErrClientClosed)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -506,14 +546,14 @@ func (ls *lease) enter(ctx context.Context) error {
 func (ls *lease) leave() { <-ls.gate }
 
 func (l *redisLock) Renew(ctx context.Context) error {
-	ls := l.currentLease()
-	if ls == nil {
-		return ErrLockExpired
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	err, _ := ls.renew(ctx)
+	ls, err := l.activeLease(ctx)
+	if err != nil {
+		return err
+	}
+	err, _ = ls.renew(ctx)
 	return err
 }
 
@@ -523,6 +563,9 @@ func (ls *lease) renew(ctx context.Context) (error, bool) {
 	}
 	defer ls.leave()
 	if ls.stopCtx.Err() != nil {
+		if ls.clientCtx.Err() != nil {
+			return checkedResult(ctx, ErrClientClosed), false
+		}
 		return ErrLockExpired, true
 	}
 	ok, err := ls.mu.ExtendContext(ctx)

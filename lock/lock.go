@@ -20,6 +20,10 @@ var ErrNotAcquired = errors.New("lock not acquired")
 // expired and no longer belongs to the current node.
 var ErrLockExpired = errors.New("lock expired")
 
+// ErrClientClosed indicates that the client can no longer perform lock
+// operations. It does not confirm that a held lock has been released.
+var ErrClientClosed = errors.New("lock: client closed")
+
 // Client is the distributed lock client interface.
 //
 // Different underlying implementations (redis/etcd/zk) provide different
@@ -42,7 +46,8 @@ type Client interface {
 	New(name string, opts ...func(*LockOption)) Lock
 
 	// Close releases the underlying connection pool and associated resources.
-	// Should be called during graceful shutdown.
+	// Release held locks first. Subsequent lock operations return
+	// ErrClientClosed unless the caller's context has already ended.
 	Close() error
 }
 
@@ -57,7 +62,8 @@ type Lock interface {
 	// times out.
 	//
 	// Internal retries follow LockOption.RetryCount and RetryDelay.
-	// Returns ErrNotAcquired for contention. Redis errors retain their cause.
+	// Returns ErrNotAcquired for contention and ErrClientClosed on shutdown.
+	// Other Redis errors retain their cause.
 	// Returns ctx.Err() when ctx is cancelled or deadline exceeded.
 	Acquire(ctx context.Context) error
 
