@@ -343,6 +343,7 @@ examples/
 
 - `Acquire` 依照配置尝试，最少一次。`TryAcquire` 只尝试一次，后续 `Acquire` 仍使用原有预算。非正重试间隔表示立即重试。
 - 竞争失败返回 `ErrNotAcquired`。超时或取消可用 `errors.Is` 检查上下文错误。连接、认证和服务端错误保留原始错误链。获取超时后按本次随机令牌尽力清理，若写入结果不明或清理失败，键可能保留到 TTL 到期。
+- `Client.Close()` 后调用 `Acquire`、`TryAcquire`、`Renew` 或 `Release`，用 `errors.Is(err, lock.ErrClientClosed)` 判断客户端已关闭。调用方上下文已取消或超时时优先返回上下文错误。原先检查 `redis.ErrClosed` 的代码需改用 `lock.ErrClientClosed`。该错误无法确认锁已释放或过期。
 - 手动续租和 Watchdog 续租串行执行。确认失锁、调用 `Release` 或关闭客户端都会停止自动续租。Redis 已确认释放成功或锁已失效时，即使调用上下文同时取消，仍返回 `nil` 或 `ErrLockExpired`。若超时或 Redis 故障导致释放结果不明，应使用新的限时上下文重试释放。客户端关闭前应先释放锁，关闭本身不会删除持有的键。
 
 ## Config 模块

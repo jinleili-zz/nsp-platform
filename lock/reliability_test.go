@@ -13,7 +13,149 @@ import (
 	"github.com/alicebob/miniredis/v2/server"
 	"github.com/go-redsync/redsync/v4"
 	rsredis "github.com/go-redsync/redsync/v4/redis"
+	"github.com/redis/go-redis/v9"
 )
+
+func requireClientClosed(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrClientClosed) || errors.Is(err, redis.ErrClosed) {
+		t.Fatalf("want only the SDK's closed-client error, got %T: %v", err, err)
+	}
+}
+
+// Model a deadline that has passed before the timer publishes ctx.Err().
+type pendingDeadline struct {
+	context.Context
+	deadline time.Time
+}
+
+func (ctx pendingDeadline) Deadline() (time.Time, bool) { return ctx.deadline, true }
+
+func TestDeadlinePrecedesClientClosed(t *testing.T) {
+	clientCtx, closeClient := context.WithCancel(t.Context())
+	closeClient()
+	c := &redisClient{ctx: clientCtx}
+	ctx := pendingDeadline{t.Context(), time.Now().Add(-time.Second)}
+	if err := c.New("closed").TryAcquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want deadline exceeded, got %v", err)
+	}
+}
+
+func TestLockAfterClientClose(t *testing.T) {
+	mr, c := getMiniRedis(t)
+	held := c.New("held", WithWatchdog()).(*redisLock)
+	if err := held.TryAcquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ls := held.currentLease()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitWatchdog(t, ls)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, h := range []Lock{held, c.New("new")} {
+		for name, op := range map[string]func(context.Context) error{
+			"Acquire": h.Acquire, "TryAcquire": h.TryAcquire, "Renew": h.Renew, "Release": h.Release,
+		} {
+			t.Run(h.Name()+"/"+name, func(t *testing.T) {
+				requireClientClosed(t, op(t.Context()))
+				if err := op(canceled); !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled caller: %v", err)
+				}
+			})
+		}
+	}
+	if !mr.Exists("held") || held.currentLease() != ls {
+		t.Fatal("close was treated as a confirmed release")
+	}
+	mr.FastForward(time.Minute)
+	if mr.Exists("held") {
+		t.Fatal("key outlived its TTL")
+	}
+}
+
+func TestLockClosedPoolErrors(t *testing.T) {
+	// Close just the pool to exercise redsync's wrapped errors independently
+	// of the SDK's preflight check, as can happen during an in-flight call.
+	_, c := getMiniRedis(t)
+	h := c.New("held")
+	if err := h.TryAcquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.(*redisClient).closer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireClientClosed(t, c.New("other").TryAcquire(t.Context()))
+	requireClientClosed(t, h.Renew(t.Context()))
+	requireClientClosed(t, h.Release(t.Context()))
+}
+
+func TestClientCloseDuringLeaseWait(t *testing.T) {
+	_, c := getMiniRedis(t)
+	h := c.New("busy").(*redisLock)
+	ls := h.adopt(&fakeMutex{})
+	if err := ls.enter(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer ls.leave()
+	done := make(chan error, 1)
+	go func() { done <- h.Release(t.Context()) }()
+	// Release stops renewals before it waits for the occupied gate.
+	select {
+	case <-ls.stopCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("release did not start")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		requireClientClosed(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("release still waiting after close")
+	}
+}
+
+func TestClientCloseStopsAcquireRetries(t *testing.T) {
+	mr, c := getMiniRedis(t)
+	if err := mr.Set("busy", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	mr.Server().SetPreHook(func(_ *server.Peer, cmd string, _ ...string) bool {
+		if cmd == "SET" {
+			attempts.Add(1)
+		}
+		return false
+	})
+	h := c.New("busy", WithRetryCount(2), WithWatchdog()).(*redisLock)
+	waiting := make(chan struct{})
+	h.rsOpts = append(h.rsOpts, redsync.WithRetryDelayFunc(func(int) time.Duration {
+		close(waiting)
+		return time.Minute
+	}))
+	done := make(chan error, 1)
+	go func() { done <- h.Acquire(t.Context()) }()
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("did not reach retry delay")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		requireClientClosed(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("acquire still waiting after close")
+	}
+	if attempts.Load() != 1 || h.currentLease() != nil {
+		t.Fatalf("expected one attempt and no lease, got %d attempts", attempts.Load())
+	}
+}
 
 // A Redis expiry must not silently grant the same Lock handle to another
 // caller. The previous caller still has a reference to Release.
@@ -292,9 +434,17 @@ func (c *lateConn) Eval(_ *rsredis.Script, args ...interface{}) (interface{}, er
 }
 
 func TestLateSetCleanup(t *testing.T) {
+	t.Run("caller canceled", func(t *testing.T) { testLateSetCleanup(t, context.Canceled) })
+	t.Run("client closed", func(t *testing.T) { testLateSetCleanup(t, ErrClientClosed) })
+}
+
+func testLateSetCleanup(t *testing.T, want error) {
 	pool := &latePool{set: make(chan string, 1), released: make(chan string, 1)}
-	client := &redisClient{rs: redsync.New(pool), ctx: t.Context()}
-	l := client.New("late", WithWatchdog()).(*redisLock)
+	clientCtx, closeClient := context.WithCancel(t.Context())
+	defer closeClient()
+	client := &redisClient{rs: redsync.New(pool), ctx: clientCtx}
+	// A long TTL keeps redsync's own timeout from unblocking the SET.
+	l := client.New("late", WithWatchdog(), WithTTL(time.Minute)).(*redisLock)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -305,9 +455,18 @@ func TestLateSetCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no SET")
 	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) || l.currentLease() != nil {
-		t.Fatalf("late lease accepted: %v", err)
+	if want == ErrClientClosed {
+		closeClient()
+	} else {
+		cancel()
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, want) || l.currentLease() != nil {
+			t.Fatalf("late acquisition: got %v, want %v and no lease", err, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("acquisition did not stop")
 	}
 	select {
 	case got := <-pool.released:
@@ -340,14 +499,54 @@ func TestAcquireReportsFinalRetryOutcome(t *testing.T) {
 	}
 }
 
-type cancelOnUnlock struct {
+type beforeReplyMutex struct {
 	fakeMutex
-	cancel context.CancelFunc
+	beforeReply func()
 }
 
-func (m *cancelOnUnlock) UnlockContext(ctx context.Context) (bool, error) {
-	m.cancel()
+func (m *beforeReplyMutex) UnlockContext(ctx context.Context) (bool, error) {
+	m.beforeReply()
 	return m.fakeMutex.UnlockContext(ctx)
+}
+
+func (m *beforeReplyMutex) ExtendContext(ctx context.Context) (bool, error) {
+	m.beforeReply()
+	return m.fakeMutex.ExtendContext(ctx)
+}
+
+func TestClientCloseDuringLeaseCommand(t *testing.T) {
+	closed := &redsync.RedisError{Node: 0, Err: redis.ErrClosed}
+	for _, tc := range []struct {
+		name        string
+		op          func(Lock, context.Context) error
+		reply, want error
+		finished    bool
+	}{
+		{"renew", Lock.Renew, closed, ErrClientClosed, false},
+		{"release", Lock.Release, closed, ErrClientClosed, false},
+		{"released", Lock.Release, nil, nil, true},
+		{"expired", Lock.Release, redsync.ErrLockAlreadyExpired, ErrLockExpired, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClient(t)
+			h := c.New(tc.name).(*redisLock)
+			h.adopt(&beforeReplyMutex{
+				fakeMutex: fakeMutex{unlockOK: tc.reply == nil, unlockErr: tc.reply, extendErr: tc.reply},
+				beforeReply: func() {
+					if err := c.Close(); err != nil {
+						t.Fatal(err)
+					}
+				},
+			})
+			err := tc.op(h, t.Context())
+			if !errors.Is(err, tc.want) || errors.Is(err, redis.ErrClosed) {
+				t.Fatalf("got %v, want %v without redis.ErrClosed", err, tc.want)
+			}
+			if (h.currentLease() == nil) != tc.finished {
+				t.Fatalf("expected finished=%v", tc.finished)
+			}
+		})
+	}
 }
 
 func TestReleaseResultDuringCancellation(t *testing.T) {
@@ -365,7 +564,7 @@ func TestReleaseResultDuringCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			l := c.New(tc.name).(*redisLock)
-			m := &cancelOnUnlock{fakeMutex: fakeMutex{unlockOK: tc.ok, unlockErr: tc.reply}, cancel: cancel}
+			m := &beforeReplyMutex{fakeMutex: fakeMutex{unlockOK: tc.ok, unlockErr: tc.reply}, beforeReply: cancel}
 			ls := l.adopt(m)
 			if err := l.Release(ctx); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)

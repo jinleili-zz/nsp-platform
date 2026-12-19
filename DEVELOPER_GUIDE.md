@@ -584,15 +584,16 @@ type Client interface {
 
 type Lock interface {
     Acquire(ctx context.Context) error    // 阻塞直到加锁成功或重试耗尽
-    TryAcquire(ctx context.Context) error // 非阻塞，失败立即返回 ErrNotAcquired
+    TryAcquire(ctx context.Context) error // 仅尝试一次
     Release(ctx context.Context) error    // 原子释放（只有持有者才能释放）
     Renew(ctx context.Context) error      // 重置 TTL 至初始值
     Name() string
 }
 
 // 哨兵错误
-lock.ErrNotAcquired  // 加锁失败
+lock.ErrNotAcquired  // 锁竞争或同一对象仍在使用中
 lock.ErrLockExpired  // 续期或释放时锁已过期
+lock.ErrClientClosed // 客户端已关闭，无法据此判断锁是否过期
 ```
 
 #### 配置项

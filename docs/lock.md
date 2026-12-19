@@ -20,6 +20,7 @@ Lock 模块解决以下问题：
 
 - `Acquire` 依照配置尝试，最少一次。`TryAcquire` 只尝试一次，后续 `Acquire` 仍使用原有预算。非正重试间隔表示立即重试。
 - 竞争失败返回 `ErrNotAcquired`。超时或取消可用 `errors.Is` 检查上下文错误。连接、认证和服务端错误保留原始错误链。获取超时后按本次随机令牌尽力清理，若写入结果不明或清理失败，键可能保留到 TTL 到期。
+- `Client.Close()` 后调用 `Acquire`、`TryAcquire`、`Renew` 或 `Release`，用 `errors.Is(err, lock.ErrClientClosed)` 判断客户端已关闭。调用方上下文已取消或超时时优先返回上下文错误。原先检查 `redis.ErrClosed` 的代码需改用 `lock.ErrClientClosed`。该错误无法确认锁已释放或过期。
 - 手动续租和 Watchdog 续租串行执行。确认失锁、调用 `Release` 或关闭客户端都会停止自动续租。Redis 已确认释放成功或锁已失效时，即使调用上下文同时取消，仍返回 `nil` 或 `ErrLockExpired`。若超时或 Redis 故障导致释放结果不明，应使用新的限时上下文重试释放。客户端关闭前应先释放锁，关闭本身不会删除持有的键。
 
 ## 核心接口
@@ -40,7 +41,7 @@ type Client interface {
 type Lock interface {
     // Acquire 阻塞获取锁，直到成功、ctx 取消或超时
     // 内部按 RetryCount 和 RetryDelay 重试
-    // 返回 ErrNotAcquired 表示重试耗尽仍未获取
+    // 返回 ErrNotAcquired 表示锁竞争或当前对象仍在使用中
     // 返回 ctx.Err() 表示上下文取消或超时
     Acquire(ctx context.Context) error
 
@@ -72,7 +73,7 @@ type Lock interface {
 | 字段名 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `TTL` | `time.Duration` | `8s` | 锁自动过期时间 |
-| `RetryCount` | `int` | `32` | Acquire 总尝试次数（含首次），耗尽后返回 ErrNotAcquired；TryAcquire 固定仅尝试 1 次 |
+| `RetryCount` | `int` | `32` | Acquire 总尝试次数（含首次），最后一次仍有竞争时返回 ErrNotAcquired。TryAcquire 固定仅尝试 1 次 |
 | `RetryDelay` | `time.Duration` | `100ms` | 重试基础间隔（实际 = RetryDelay + 随机抖动，抖动范围 [0, RetryDelay/2)） |
 | `EnableWatchdog` | `bool` | `false` | 启用自动续约（每 TTL/3 续约一次） |
 
@@ -421,3 +422,4 @@ func good2(client lock.Client, ctx context.Context) {
 |------|------|----------|
 | `ErrNotAcquired` | 锁竞争或当前对象仍在使用中 | 重试或返回"资源繁忙" |
 | `ErrLockExpired` | 锁已过期或不属于当前持有者 | 检查 TTL 设置，考虑启用 Watchdog |
+| `ErrClientClosed` | 客户端已关闭，无法确认锁的归属 | 停止使用该客户端。后续操作需要新客户端，原锁可能保留至 TTL 到期 |
