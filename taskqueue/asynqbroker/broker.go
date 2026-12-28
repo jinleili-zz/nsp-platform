@@ -24,10 +24,10 @@ func NewBroker(opt asynq.RedisConnOpt) *Broker {
 	return NewBrokerWithConfig(opt, BrokerConfig{})
 }
 
-// NewBrokerWithConfig creates an asynq-backed Broker with optional runtime logger configuration.
+// NewBrokerWithConfig creates an asynq-backed Broker with publisher and task defaults.
 func NewBrokerWithConfig(opt asynq.RedisConnOpt, cfg BrokerConfig) *Broker {
 	return &Broker{
-		client:          asynq.NewClient(opt),
+		client:          asynq.NewClient(withDialPolicy(opt, cfg)),
 		log:             resolveRuntimeLogger(cfg.Logger),
 		defaultTimeout:  cfg.DefaultTimeout,
 		defaultMaxRetry: cfg.DefaultMaxRetry,

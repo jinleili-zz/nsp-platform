@@ -49,7 +49,7 @@ type Task struct {
 runtimeLog := logger.Platform().With("module", "mail-worker")
 
 defaultMaxRetry := 3
-broker := asynqbroker.NewBrokerWithConfig(asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}, asynqbroker.BrokerConfig{
+broker := asynqbroker.NewBrokerWithConfig(asynq.RedisClientOpt{Addr: os.Getenv("REDIS_ADDR")}, asynqbroker.BrokerConfig{
     Logger:          runtimeLog,
     DefaultTimeout:  30 * time.Second,
     DefaultMaxRetry: &defaultMaxRetry,
@@ -86,7 +86,7 @@ _, _ = broker.Publish(ctx, &taskqueue.Task{
 ## 消费任务
 
 ```go
-consumer := asynqbroker.NewConsumer(asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}, asynqbroker.ConsumerConfig{
+consumer := asynqbroker.NewConsumer(asynq.RedisClientOpt{Addr: os.Getenv("REDIS_ADDR")}, asynqbroker.ConsumerConfig{
     Concurrency:       4,
     TaskCheckInterval: 500 * time.Millisecond,
     Queues: map[string]int{
@@ -113,6 +113,25 @@ consumer.Handle("email:send", func(ctx context.Context, task *taskqueue.Task) er
 如果不显式提供 `RuntimeLogger` / `BrokerConfig.Logger` / `InspectorConfig.Logger`，`asynqbroker` 默认使用仓库 `logger.Platform()` 记录运行时日志；如果 `ConsumerConfig.Logger` 为空，asynq 框架日志也会默认桥接到仓库 `logger`。
 
 `ConsumerConfig.TaskCheckInterval` 用于控制所有队列都空闲时，consumer 轮询新任务的间隔。`0` 或负值不会显式传给 asynq，保持其内部默认值 `1s`；正值会被限制在 `[200ms, 2s]` 范围内，越界时会自动钳制并通过运行时日志输出 warn。
+
+## 发布端 Redis 建连重试
+
+`NewBroker` 和 `NewBrokerWithConfig` 对标准单机和 Cluster 的普通 TCP 连接默认启用快速重连。任务下发和回调共用这套策略。连接池能复用已有连接时不拨号。Consumer、Inspector 和锁客户端保持各自的行为。
+
+| 配置 | 零值 | 正值 | 负值 |
+| --- | --- | --- | --- |
+| `BrokerConfig.DialAttemptTimeout` | 单次 1 秒 | 限制一次 DNS 解析和 TCP 建连的总时间 | 关闭增强，原样使用 Redis 选项 |
+| Redis 选项的 `DialTimeout` | 启用增强时一轮 3 秒 | 保留指定的建连预算 | 原样使用 Redis 选项 |
+
+同一轮内的尝试和退避共享时间预算。go-redis v9.17.3 默认最多拨号 5 次，失败间隔 100ms。持续丢包时，默认配置下可能在约 0、1.1、2.2 秒尝试。剩余预算不足时会提前结束。多节点、池等待、命令重试和读写都可能增加耗时，**3 秒并非一次 Publish 的总时限**。直接配置较短的整轮超时可能只够拨号一次。
+
+同一 Broker 的并发拨号共享解析器。DNS 超时且拨号上下文仍有效时，Broker 至多每个单次拨号时长更换一次解析器，让后续拨号有机会发起新查询。系统缓存、cgo 和并发合并会影响实际报文数量。降低单次上限可能加大 DNS 压力，也可能中断正常的慢连接。
+
+长时间故障时，go-redis 连接池在累计拨号失败达到池大小后可能直接返回上次错误，直到后台探测成功。DNS 恢复后仍可能有短暂失败，之前发布失败的消息不会自动补发。
+
+TLS、Sentinel、Unix socket、自定义 `RedisConnOpt` 以及设置了 `net.DefaultResolver.Dial` 的进程使用原配置。需要回退时设置 `BrokerConfig{DialAttemptTimeout: -1}` 并重建 Broker。升级前请将未命名的 BrokerConfig 字面量改成带字段名的写法。
+
+每次 `Publish` 仍只调用一次 `EnqueueContext`。底层可能重试 Redis 命令，写入后丢失响应时任务可能已经入队。不要因超时或 EOF 直接重发非幂等任务。任务执行重试仍由 `MaxRetry` 和 `DefaultMaxRetry` 控制。
 
 ## Timeout 与 MaxRetry
 
@@ -235,7 +254,7 @@ envelope 对空载荷与旧消息的兼容约定：
 ## Inspector
 
 ```go
-inspector := asynqbroker.NewInspectorWithConfig(asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}, asynqbroker.InspectorConfig{
+inspector := asynqbroker.NewInspectorWithConfig(asynq.RedisClientOpt{Addr: os.Getenv("REDIS_ADDR")}, asynqbroker.InspectorConfig{
     Logger: runtimeLog,
 })
 defer inspector.Close()

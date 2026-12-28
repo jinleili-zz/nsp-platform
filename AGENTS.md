@@ -328,10 +328,12 @@ examples/
 - `Timeout` 零值表示"未设置"，不传 `asynq.Timeout()` option
 - `MaxRetry` 为 `nil` 表示"未设置"，`*int` 指针允许区分"未设置"与"显式设为 0（不重试）"
 - 负数 `MaxRetry` 会被钳制为 0
-- `asynqbroker.BrokerConfig` 当前包含 `Logger`、`DefaultTimeout time.Duration`、`DefaultMaxRetry *int`
+- `asynqbroker.BrokerConfig` 当前包含 `Logger`、`DefaultTimeout time.Duration`、`DefaultMaxRetry *int`、`DialAttemptTimeout time.Duration`
 - `DefaultTimeout` 和 `DefaultMaxRetry` 作为 Broker 实例级别的默认值
 - Publish 时优先级链：`Task 字段 > BrokerConfig 默认 > asynq 内置默认（25 次 / 30min）`
 
+- 发布端标准单机和 Cluster 普通 TCP 连接默认单次拨号 1 秒，整轮建连 3 秒。正值 `DialAttemptTimeout` 和 Redis 选项 `DialTimeout` 分别覆盖单次和整轮上限，任一负值均恢复原始 Redis 选项。TLS、Sentinel、Unix、自定义连接工厂及配置了 `net.DefaultResolver.Dial` 的路径保留原行为。
+- DNS 超时后按 Broker 限频更换解析器。由 go-redis 重试拨号。3 秒不限制整个 Publish。平台每次只调用一次 EnqueueContext，命令响应丢失时仍可能已经入队。接入和回退见 [TaskQueue](docs/modules/taskqueue.md)。
 - 发布时最终生效的正超时按整秒向上取整并记录舍入警告，超过可表示的最大整秒数时钳制到最大整秒。零值仍继承默认设置。
 - 消息封套允许显式 `payload: null` 并保留回复、追踪和元数据。缺失该字段仍按原始消息处理。空载荷封套还须包含追踪、回复或元数据中的至少一项，且只允许 v1 已知字段。发布时，若原始业务数据本身能被识别为封套，SDK 会额外封装一层。消费端和 Inspector 只解包一次。已入队且与合法封套完全相同的原始消息无法自动区分。
 - 仅当 `Retried < MaxRetry` 时，`IsFailure=false` 可保留重试次数。预算耗尽时直接归档。
