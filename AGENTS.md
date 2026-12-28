@@ -27,6 +27,7 @@
 - `taskqueue`
 - `lock`
 - `config`
+- `version`
 
 如需修改文档，必须以当前代码实现和当前导出 API 为准，不要继续沿用旧的 `nsp-common/pkg/...` 路径描述。
 
@@ -351,6 +352,10 @@ examples/
 
 `Close` 可重复调用，取消待执行的防抖定时器，等待监听循环退出并关闭监听描述符。回调内可以调用 `Close`。已开始的回调可以执行完，后续回调会跳过。关闭后仍可手动 `Load`，不会重启监听。文件被移除或监听器报错时本轮监听结束，需要创建新 Loader 才能重新监听。
 
+## Version 模块
+
+`github.com/jinleili-zz/nsp-platform/version` 提供 `Current() string` 和 `Commit() string`。平台作为依赖时不能使用业务主模块的 Git 信息。构建脚本 `version/ldflags.sh` 按实际选中的模块来源解析平台提交，接入方式见 [版本查询](docs/modules/version.md)。
+
 ## 示例与中间件顺序
 
 当前示例服务位于：
@@ -378,6 +383,7 @@ examples/
 
 - `go test ./auth`
 - `go test ./trace`
+- `go test ./version`
 - `go test ./saga`
 
 说明：

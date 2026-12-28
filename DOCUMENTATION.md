@@ -9,6 +9,7 @@ NSP (Network Service Platform) 是一个基于 Go 语言构建的微服务平台
 - **saga** - SAGA 分布式事务模块
 - **logger** - 统一日志模块
 - **taskqueue** - 异步任务队列 Broker 抽象模块
+- [**version**](docs/modules/version.md) - 平台版本与 Git 提交号
 
 ## 目录结构
 
@@ -21,6 +22,7 @@ nsp-platform/
 ├── taskqueue/          # 异步任务队列 Broker 抽象
 ├── lock/               # 分布式锁
 ├── config/             # 配置管理
+├── version/            # 平台版本与 Git 提交号
 ├── docs/               # 文档
 │   └── reviews/        # 代码评审记录
 └── examples/           # 示例代码
