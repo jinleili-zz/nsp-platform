@@ -17,6 +17,9 @@ type BrokerConfig struct {
 	Logger          logger.Logger
 	DefaultTimeout  time.Duration // Broker-wide default task timeout; zero means not set; positive values are rounded up to whole seconds
 	DefaultMaxRetry *int          // Broker-wide default max retry; nil means not set
+	// DialAttemptTimeout limits one publisher TCP dial. Zero uses 1s.
+	// A negative value disables the policy, including the 3s default dial budget.
+	DialAttemptTimeout time.Duration
 }
 
 type InspectorConfig struct {

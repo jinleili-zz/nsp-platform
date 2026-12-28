@@ -1243,6 +1243,8 @@ type Task struct {
 
 **Producer：发布任务**
 
+普通 TCP 发布端默认单次拨号 1 秒、整轮建连 3 秒。业务未指定时自动生效。使用 `BrokerConfig.DialAttemptTimeout` 覆盖单次上限，负值关闭增强。不要把 `Task.MaxRetry` 当作发布重试次数。回执丢失时任务可能已经入队，详见 [TaskQueue](docs/modules/taskqueue.md)。
+
 ```go
 broker := asynqbroker.NewBroker(asynq.RedisClientOpt{Addr: os.Getenv("REDIS_ADDR")})
 defer broker.Close()
