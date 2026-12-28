@@ -19,6 +19,7 @@ go get github.com/jinleili-zz/nsp-platform
 | trace | `github.com/jinleili-zz/nsp-platform/trace` | 分布式链路追踪 |
 | lock | `github.com/jinleili-zz/nsp-platform/lock` | 分布式锁 |
 | config | `github.com/jinleili-zz/nsp-platform/config` | 配置管理 |
+| [version](docs/modules/version.md) | `github.com/jinleili-zz/nsp-platform/version` | 查询当前程序使用的平台版本和 Git 提交号 |
 
 ## 快速开始
 
@@ -78,6 +79,7 @@ nsp-platform/
 ├── trace/              # 分布式链路追踪
 ├── lock/               # 分布式锁
 ├── config/             # 配置管理
+├── version/            # 平台版本与 Git 提交号
 ├── docs/               # 详细文档
 └── examples/           # 示例代码
 ```

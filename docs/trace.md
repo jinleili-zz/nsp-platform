@@ -1,6 +1,8 @@
 # Trace 模块
 
 > 包路径：`github.com/jinleili-zz/nsp-platform/trace`
+>
+> 排查业务服务使用的 Trace 版本时，参见[平台版本与 Git 提交号](modules/version.md)。
 
 ## 功能说明
 

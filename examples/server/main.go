@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,10 +13,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jinleili-zz/nsp-platform/auth"
-	"github.com/jinleili-zz/nsp-platform/logger"
-	"github.com/jinleili-zz/nsp-platform/trace"
 	"github.com/jinleili-zz/nsp-platform/examples/internal/handler"
 	"github.com/jinleili-zz/nsp-platform/examples/internal/middleware"
+	"github.com/jinleili-zz/nsp-platform/logger"
+	"github.com/jinleili-zz/nsp-platform/trace"
+	"github.com/jinleili-zz/nsp-platform/version"
 )
 
 func main() {
@@ -23,7 +25,12 @@ func main() {
 	addr := flag.String("addr", ":8080", "HTTP server address")
 	dev := flag.Bool("dev", false, "Enable development mode")
 	logFile := flag.String("log-file", "", "Log file path (enables multi-output: console + file)")
+	showVersion := flag.Bool("version", false, "Print the nsp-platform version and Git commit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("nsp-platform %s commit=%s\n", version.Current(), version.Commit())
+		return
+	}
 
 	// Initialize logger
 	var cfg *logger.Config
@@ -104,7 +111,8 @@ func main() {
 
 	// Start server in goroutine
 	go func() {
-		logger.Info("server starting", "addr", *addr, "log_file", *logFile)
+		logger.Info("server starting", "addr", *addr, "log_file", *logFile,
+			"nsp_platform_version", version.Current(), "nsp_platform_commit", version.Commit())
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Fatal("server failed to start", logger.FieldError, err)
 		}

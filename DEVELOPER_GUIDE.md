@@ -56,6 +56,7 @@
 | **lock** | `lock` | 分布式锁，基于 Redis Cluster，支持 Watchdog 自动续期 |
 | **saga** | `saga` | SAGA 分布式事务，自动补偿回滚，支持同步/异步步骤 |
 | **taskqueue** | `taskqueue` | 异步任务队列 Broker 抽象，当前仓库提供 asynq 适配 |
+| [**version**](docs/modules/version.md) | `version` | 在业务程序中读取平台模块版本与 Git 提交号 |
 
 ### 设计原则
 
